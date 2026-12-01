@@ -554,6 +554,39 @@ def _collect_old_disposable_pairs(messages, tool_names, *, keep: int = 24):  # n
     return set().union(*removable) if removable else set()
 
 
+def _record_runtime_deferral(reason: str) -> None:
+    """Publish a host-owned outcome bound to this exact container invocation.
+
+    Model prose and merged container logs are not an authority for supervisor
+    decisions. A fresh invocation ID also prevents a restored/stale file from
+    granting another attempt a compression deferral.
+    """
+    invocation = os.environ.get("SMACX_HARNESS_INVOCATION_ID")
+    run_id = os.environ.get("SMACX_HARNESS_RUN_ID")
+    path_value = os.environ.get("SMACX_RUNTIME_DEFERRAL_FILE")
+    if not invocation or not run_id or not path_value:
+        return
+    if reason not in {"compression_lock_contended", "compression_transient_block"}:
+        return
+    path = Path(path_value)
+    temporary = path.with_name(path.name + "." + invocation + ".tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump({"schema": "smacx.runtime-deferral.v1", "run_id": run_id,
+                       "invocation_id": invocation, "reason": reason,
+                       "observed_unix": time.time()}, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    except OSError:
+        logging.getLogger("smacx.context").warning("Could not persist runtime deferral", exc_info=True)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _install() -> None:
     sovereign_mode = os.environ.get("SMACX_STRICT_SYSTEM_PROMPT") == "1"
     specialist_mode = os.environ.get("SMACX_SPECIALIST_STRICT_PROMPT") == "1"
@@ -628,12 +661,12 @@ def _install() -> None:
             if not isinstance(sanitized, list):
                 return sanitized
             sanitized = canonical_system(sanitized)
-        # Normalize only explicit successful memory receipts. Preserve failures,
-        # tool pairing and durable history; do not interpret arbitrary tool prose.
-        for row in sanitized:
-            if not isinstance(row, dict) or row.get("role") != "tool":
-                continue
-            row["content"] = _memory_completion_content(row.get("content"))
+            # Normalize only explicit successful memory receipts. Preserve failures,
+            # tool pairing and durable history; do not interpret arbitrary tool prose.
+            for row in sanitized:
+                if not isinstance(row, dict) or row.get("role") != "tool":
+                    continue
+                row["content"] = _memory_completion_content(row.get("content"))
             assistant_rows = [
                 index for index, message in enumerate(sanitized)
                 if isinstance(message, dict) and message.get("role") == "assistant"
@@ -661,6 +694,34 @@ def _install() -> None:
     # removes superseded, repetitive game-state payloads without altering the
     # durable Hermes transcript.
     import run_agent  # type: ignore
+
+    # The pinned Hermes runtime can yield with exit code zero while compression
+    # is owned by another path. Preserve the upstream result and publish a
+    # machine outcome separately from provider-visible prose.
+    try:
+        import agent.conversation_loop as conversation_loop  # type: ignore
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"agent.conversation_loop", "agent"}:
+            raise
+        conversation_loop = None
+    if conversation_loop is not None:
+        from functools import wraps
+        from inspect import signature
+
+        original_deferred = conversation_loop._compression_deferred_result
+        original_deferred = getattr(original_deferred, "_smacx_original", original_deferred)
+        deferred_signature = signature(original_deferred)
+
+        @wraps(original_deferred)
+        def marked_compression_deferred_result(*args, **kwargs):  # noqa: ANN002,ANN003
+            result = original_deferred(*args, **kwargs)
+            reason = deferred_signature.bind_partial(*args, **kwargs).arguments.get("reason")
+            _record_runtime_deferral("compression_transient_block" if reason == "transient_block"
+                                     else "compression_lock_contended")
+            return result
+
+        marked_compression_deferred_result._smacx_original = original_deferred
+        conversation_loop._compression_deferred_result = marked_compression_deferred_result
 
     if os.environ.get("SMACX_DIAGNOSTICS_ENABLED") == "1":
         from smacx_diagnostics import DiagnosticWriter, install_hermes_capture, install_httpx_capture
@@ -853,6 +914,17 @@ def _install() -> None:
             pruned_tool_calls = pruned_tool_results = continuation_metrics["settled_protocol_pairs_removed"]
         else:
             filtered = sanitized
+        # Continuation owns a deep copy. Rebind argument edits to the actual
+        # outgoing rows; the earlier map still points into the discarded copy.
+        # Keep this after either continuation mode so argument/result compaction
+        # always transforms the same provider projection.
+        tool_calls_by_id = {
+            call["id"]: call
+            for message in filtered
+            if isinstance(message, dict) and message.get("role") == "assistant"
+            for call in message.get("tool_calls") or []
+            if isinstance(call, dict) and isinstance(call.get("id"), str)
+        }
         if compacted_reasoning or compacted_think_blocks \
                 or compacted_frames or compacted_boundaries \
                 or pruned_tool_calls or pruned_tool_results:
