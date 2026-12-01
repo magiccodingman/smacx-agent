@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from semantic_playthrough import handle_interaction
+from native_command_guard import same_snapshot_catalog
 from smacx_controller import bridge_request, new_game
 
 
@@ -24,7 +25,7 @@ def guarded(source: dict[str, Any], command: str, **arguments: object) -> dict[s
         command=command,
         match_id=source["match_id"],
         session_id=source["session_id"],
-        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], expected_revision=source["revision"],
         **arguments,
     )
 
@@ -112,7 +113,10 @@ def main() -> int:
                         return 8
                 fresh = bridge_request("semantic_snapshot").get("snapshot", {})
                 if fresh.get("interaction", {}).get("kind") == "turn":
-                    guarded(fresh, "end_turn")
+                    management = same_snapshot_catalog(
+                        fresh, bridge_request("semantic_choices", kind="game_management")
+                    )
+                    guarded(management, "end_turn")
                 time.sleep(0.2)
                 continue
             choices = bridge_request("semantic_choices", kind="unit_actions", unit_id=int(probe["id"]))

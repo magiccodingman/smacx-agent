@@ -24,6 +24,7 @@ def command(source: dict[str, Any], command_name: str, **arguments: object) -> d
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -103,7 +104,7 @@ def main() -> int:
     duplicate_code = duplicate.get("error", {}).get("code")
     if not acknowledged.get("ok") \
             or duplicate.get("ok") \
-            or duplicate_code not in {"stale_state", "popup_transition_pending"} \
+            or duplicate_code not in {"consumed_choice_binding"} \
             or not wait_for_turn(deadline):
         emit("failure", {"stage": "acknowledge", "result": acknowledged,
                          "duplicate": duplicate})

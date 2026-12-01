@@ -2646,18 +2646,16 @@ def _graphiti_recall(identity: dict, query: str, *, limit: int = 6) -> dict:
 
 @mcp.tool(
     description=(
-        "Inspect the semantic world using returned opaque references. For force composition use mode=forces detail=roster; deep retrieves full individual evidence. Modes cover geography, "
-        "mechanics, routes, forces, bases, intelligence and changes. Detail levels have fixed ceilings. "
-        "For settlement discovery use mode=settlement with origin_ref=base, colony, location or region and radius (default3). "
-        "Optional scenario_json has purpose:expansion|growth|production|coastal_access|strategic_outpost, domain:land|sea|both, "
-        "max_travel_turns (requires colony origin). Candidates are advisory; you can choose any location. "
-        "Before consequential settlement, mode=compare with nominated location subject_refs returns current native founding legality, known radius overlap, yields, distance and logistics evidence; compare alternatives when available because legal does not mean strategically good. "
-        "Compare frontier subject_refs for exploration access; area on a mass gives shape evidence. Compare with a unit origin gives connectors; deep adds bounded two-tile passages. Unknown terrain is never routed through. Counterfactual mode takes scenario_json: "
-        "site_economy with populations:[1,2,3] and up to four subject locations; "
-        "social|terraform|action with decision_id and choice_id from a current final choice; "
-        "deployment with capability (combat|colony|former|transport|probe|supply), target_ref, "
-        "and optional choice_refs:[{decision_id,choice_id}] for up to four build, hurry or upgrade options. "
-        "Put kind in scenario_json; target_ref is a tool argument. Movement action previews cover support and garrison consequences, not combat odds or arrival. Previews are conditional and never execute."
+        "Use returned opaque refs; bounded detail. forces(detail=roster):composition; deep:individual evidence. "
+        "settlement(origin_ref:base|colony|location|region,radius); scenario_json: "
+        "purpose:expansion|growth|production|coastal_access|strategic_outpost, domain:land|sea|both, max_travel_turns(colony only). "
+        "Advisory sites; choose any. Before settling compare subject_refs/available alternatives: current native founding legality, "
+        "known radius overlap, yields, distance, logistics; legality is not strategy. "
+        "compare(frontier):exploration access; area(mass):shape; compare(unit origin):connectors, deep:bounded two-tile passages. "
+        "Routes exclude unknown terrain. counterfactual scenario_json.kind: site_economy(populations:[1,2,3], <=4 subject_refs); "
+        "social|terraform|action(current final decision_id,choice_id); deployment(capability:combat|colony|former|transport|probe|supply, "
+        "optional choice_refs:[{decision_id,choice_id}], <=4 build/hurry/upgrade options). target_ref:tool argument. "
+        "Movement preview:support/garrison, not combat odds/arrival. Conditional previews never execute."
     )
 )
 def smac_world(

@@ -78,6 +78,7 @@ PYTHON_SCRIPTS = (
     "movement_receipt_delivery_test.py",
     "multiplayer_wait_receipt_test.py",
     "native_action_binding_test.py",
+    "native_live_guard_contract_test.py",
     "native_observation_contract_test.py",
     "native_popup_prefix_contract_test.py",
     "native_transport_outcome_test.py",

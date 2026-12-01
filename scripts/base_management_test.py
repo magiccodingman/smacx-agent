@@ -23,6 +23,7 @@ def command(choices: dict, command_name: str, **arguments: object) -> dict:
         match_id=choices["match_id"],
         session_id=choices["session_id"],
         expected_revision=choices["revision"],
+        choice_binding_id=choices["choice_binding_id"],
         **arguments,
     )
 
@@ -153,7 +154,7 @@ def main() -> int:
             and permission_changed.get("ok")
             and permission_changed.get("production_recalculated") is True
             and governor_disabled.get("ok")
-            and stale_permission.get("error", {}).get("code") == "stale_state"
+            and stale_permission.get("error", {}).get("code") == "consumed_choice_binding"
             and after_permission["governor"]["permissions"]["secret_projects"]
                 is bool(permission["active"])
             and queued.get("ok")

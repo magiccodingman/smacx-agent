@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from semantic_playthrough import handle_interaction
 from smacx_controller import bridge_request, new_game
 
@@ -23,6 +24,7 @@ def command(source: dict[str, Any], name: str, **arguments: object) -> dict[str,
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -102,6 +104,10 @@ def main() -> int:
             target_prototype_id=source_id,
             confirm_upgrade=1,
         )
+        # Independent probe: require unchanged entities and consent terms.
+        choices = same_catalog_state(
+            choices, bridge_request("semantic_choices", kind="unit_actions", unit_id=unit_id),
+        )
         refused = command(
             choices,
             "upgrade_unit",
@@ -114,6 +120,10 @@ def main() -> int:
                 or int(refused.get("energy_cost", -1)) != quoted_cost:
             return 4
 
+        # Independent probe: require unchanged entities and consent terms.
+        choices = same_catalog_state(
+            choices, bridge_request("semantic_choices", kind="unit_actions", unit_id=unit_id),
+        )
         upgraded = command(
             choices,
             "upgrade_unit",
@@ -152,7 +162,7 @@ def main() -> int:
             confirm_upgrade=1,
         )
         emit("stale_guard", stale)
-        if stale.get("error", {}).get("code") != "stale_state":
+        if stale.get("error", {}).get("code") != "consumed_choice_binding":
             return 7
 
         emit("pass", {

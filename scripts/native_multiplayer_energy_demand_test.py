@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 
+from native_command_guard import same_catalog_state, same_selected_unit, same_snapshot_catalog
 from smacx_control import ControlPlane
 from smacx_docker import DockerClient
 from smacx_store import MemoryScope, SmacxStore
@@ -27,7 +28,7 @@ def exercise(manager, ids, response):
 
     def command(i, frame, name, **args):
         return call(i, 'semantic_command', command=name, match_id=frame['match_id'],
-                    session_id=frame['session_id'], expected_revision=frame['revision'], **args)
+                    session_id=frame['session_id'], choice_binding_id=frame["choice_binding_id"], expected_revision=frame['revision'], **args)
 
     def energy(state):
         return {f['id']: f['energy'] for f in state['factions']}
@@ -49,6 +50,13 @@ def exercise(manager, ids, response):
             f = call(instance, 'semantic_choices', kind='interaction' if kind != 'turn' else 'game_management')
             if kind == 'turn' and n == 0 and moves < 2:
                 unit, tile = [(0, 1235), (1, 1275)][moves]
+                selected = next(row for row in call(instance, 'list_units', scope='own', limit=1000)['items']
+                                if row['id'] == unit)
+                f = same_snapshot_catalog(s, call(instance, 'semantic_choices',
+                    kind='unit_actions', unit_id=unit, target_tile_id=tile))
+                same_selected_unit(selected, f)
+                assert any(row.get('command') == 'move_unit' and row.get('target_tile_id') == tile
+                           for row in f.get('choices', [])), f
                 result = command(instance, f, 'move_unit', unit_id=unit, target_tile_id=tile)
                 moves += 1
             else:
@@ -68,7 +76,7 @@ def exercise(manager, ids, response):
     assert energy(before[0]) == energy(before[1])
     invalid = command(ids[0], target, 'respond_to_diplomatic_offer', response='invalid')
     assert not invalid.get('ok')
-    assert call(ids[0], 'semantic_choices', kind='interaction')['revision'] == target['revision']
+    target = same_catalog_state(target, call(ids[0], 'semantic_choices', kind='interaction'))
     receipt = command(ids[0], target, 'respond_to_diplomatic_offer', response=response)
     assert receipt.get('ok') and receipt['energy_change_verified'] is False, receipt
     assert receipt['relationship_change_verified'] is False

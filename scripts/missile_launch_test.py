@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from semantic_playthrough import handle_interaction
 from smacx_controller import bridge_request, new_game
 
@@ -23,6 +24,7 @@ def command(source: dict[str, Any], name: str, **arguments: object) -> dict[str,
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -200,6 +202,10 @@ def main() -> int:
     if refused.get("error", {}).get("code") != "atrocity_confirmation_required":
         emit("failure", {"stage": "planet_buster_confirmation", "result": refused})
         return 13
+    # Independent probe: require unchanged entities and consent terms.
+    exact = same_catalog_state(
+        exact, unit_choices(int(planet_buster["id"]), int(enemy["tile_id"])),
+    )
     launched = command(
         exact, "launch_missile", unit_id=launch["unit_id"],
         target_tile_id=launch["target_tile_id"],

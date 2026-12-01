@@ -9,6 +9,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state, same_selected_unit
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 from semantic_playthrough import handle_interaction
 
@@ -21,7 +22,7 @@ def command(source: dict[str, Any], command_name: str, **arguments: object) -> d
     return bridge_request(
         "semantic_command", timeout=10, command=command_name,
         match_id=source["match_id"], session_id=source["session_id"],
-        expected_revision=source["revision"], **arguments,
+        choice_binding_id=source["choice_binding_id"], expected_revision=source["revision"], **arguments,
     )
 
 
@@ -52,6 +53,7 @@ def main() -> int:
     phases: list[str] = []
     stale_source: dict[str, Any] | None = None
     initial_unit_id = -1
+    initial_unit: dict[str, Any] = {}
     mutation_guard_verified = False
     observed_outcome: dict[str, Any] = {}
 
@@ -71,10 +73,11 @@ def main() -> int:
             if refs and initial_unit_id < 0:
                 units = bridge_request("list_units", scope="own", limit=256)
                 target_ref = refs[0].get("own_unit_ref")
-                initial_unit_id = next(
-                    int(item["id"]) for item in units.get("items", [])
+                initial_unit = next(
+                    item for item in units.get("items", [])
                     if item.get("own_unit_ref") == target_ref
                 )
+                initial_unit_id = int(initial_unit["id"])
             time.sleep(0.05)
             continue
 
@@ -88,6 +91,7 @@ def main() -> int:
             phase = str(advance["phase"])
             phases.append(phase)
             if not mutation_guard_verified and initial_unit_id >= 0:
+                same_selected_unit(initial_unit, choices)
                 blocked = command(
                     choices, "disband_unit", unit_id=initial_unit_id,
                     confirm_disband=1,
@@ -97,6 +101,9 @@ def main() -> int:
                                      "result": blocked})
                     return 4
                 mutation_guard_verified = True
+                choices = same_catalog_state(
+                    choices, bridge_request("semantic_choices", kind="interaction")
+                )
             stale_source = choices
             result = command(choices, "advance_endgame_presentation", phase=phase)
             if not result.get("ok"):
@@ -168,7 +175,7 @@ def main() -> int:
                             if item.get("command") == "advance_endgame_presentation"), ""),
             )
             stale_rejected = stale.get("error", {}).get("code") in {
-                "stale_state", "not_in_game", "endgame_presentation_changed",
+                "consumed_choice_binding", "stale_state", "not_in_game", "endgame_presentation_changed",
             }
         except BridgeUnavailable:
             stale_rejected = True

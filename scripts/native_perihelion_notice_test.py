@@ -75,7 +75,7 @@ def main() -> int:
                 return call(
                     instance_id, "semantic_command", command=name,
                     match_id=frame["match_id"], session_id=frame["session_id"],
-                    expected_revision=frame["revision"], **arguments,
+                    choice_binding_id=frame["choice_binding_id"], expected_revision=frame["revision"], **arguments,
                 )
 
             observed = None

@@ -76,7 +76,8 @@ def main() -> int:
     result = bridge_request(
         "semantic_command", command="skip_unit",
         match_id=choices["match_id"], session_id=choices["session_id"],
-        expected_revision=choices["revision"], unit_id=native_id,
+        expected_revision=choices["revision"],
+        choice_binding_id=choices["choice_binding_id"], unit_id=native_id,
     )
     if not result.get("ok"):
         emit("failure", {"stage": "guarded_skip", "result": result})

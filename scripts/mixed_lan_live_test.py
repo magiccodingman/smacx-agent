@@ -54,6 +54,7 @@ def execute_choice(manager: WorkerManager, instance_id: str,
         "match_id": choices["match_id"],
         "session_id": choices["session_id"],
         "expected_revision": choices["revision"],
+        "choice_binding_id": choices["choice_binding_id"],
     }
     arguments.update({key: choice[key] for key in permitted if key in choice})
     arguments.update(extra)

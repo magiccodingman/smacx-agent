@@ -15,6 +15,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import catalog_guard
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 
 TRACE_ACTIONS = False
@@ -23,20 +24,8 @@ def emit(event: str, payload: object) -> None:
     print(json.dumps({"event": event, "payload": payload}, separators=(",", ":")), flush=True)
 
 
-def snapshot_guard(snapshot: dict[str, Any]) -> dict[str, str]:
-    return {
-        "match_id": snapshot["match_id"],
-        "session_id": snapshot["session_id"],
-        "expected_revision": snapshot["revision"],
-    }
-
-
 def response_guard(response: dict[str, Any]) -> dict[str, str]:
-    return {
-        "match_id": response["match_id"],
-        "session_id": response["session_id"],
-        "expected_revision": response["revision"],
-    }
+    return catalog_guard(response)
 
 
 def retryable(result: dict[str, Any]) -> bool:

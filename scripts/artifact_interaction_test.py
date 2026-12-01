@@ -19,7 +19,8 @@ def guarded(source: dict[str, Any], command: str, **arguments: object) -> dict[s
     return bridge_request(
         "semantic_command", command=command,
         match_id=source["match_id"], session_id=source["session_id"],
-        expected_revision=source["revision"], **arguments,
+        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], **arguments,
     )
 
 

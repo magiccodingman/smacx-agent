@@ -32,7 +32,9 @@ with tempfile.TemporaryDirectory() as temporary:
             'turn':4,'year':2104,'ready_unit_refs':[],'protocol':{'phase':'turn'},'interaction':{}}
     def bridge(operation,**arguments):
         if operation=='semantic_snapshot':return {'ok':True,'snapshot':dict(native)}
-        if operation=='semantic_choices':return {'ok':True,**{k:native[k] for k in ('match_id','session_id','revision')},'choices':[]}
+        if operation=='semantic_choices':return {'ok':True,**{k:native[k] for k in ('match_id','session_id','revision')},
+            'choice_binding_id':'fixture-memory-guard','choice_binding_turn':native['turn'],
+            'choice_entity_bindings':{'units':{},'bases':{}},'choices':[]}
         raise AssertionError(operation)
     with patch.object(c,'_store',return_value=store),patch.object(c,'_journal',return_value=journal), \
          patch.object(c,'bridge_request',side_effect=bridge),patch.object(m,'_call',side_effect=bridge), \

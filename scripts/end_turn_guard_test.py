@@ -60,6 +60,7 @@ def main() -> int:
         "semantic_command", timeout=10, command="end_turn",
         match_id=choices["match_id"], session_id=choices["session_id"],
         expected_revision=choices["revision"],
+        choice_binding_id=choices["choice_binding_id"],
     )
     if attempted.get("ok") or attempted.get("error", {}).get("code") != "units_still_ready":
         emit("failure", {"stage": "execution_gate", "result": attempted})

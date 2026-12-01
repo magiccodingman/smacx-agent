@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from semantic_playthrough import handle_interaction
 from smacx_controller import bridge_request, new_game
 
@@ -24,6 +25,7 @@ def guarded(source: dict[str, Any], command: str, **arguments: object) -> dict[s
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -77,6 +79,10 @@ def main() -> int:
         emit("recycle_guard", refused)
         if refused.get("error", {}).get("code") != "recycle_confirmation_required":
             return 7
+        # Independent probe: require unchanged entities and consent terms.
+        choices = same_catalog_state(
+            choices, bridge_request("semantic_choices", kind="base_management", base_id=base_id),
+        )
         recycled = guarded(
             choices,
             "recycle_facility",

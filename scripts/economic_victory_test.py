@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 from semantic_playthrough import handle_interaction
 
@@ -20,7 +21,8 @@ def command(source: dict[str, Any], command_name: str, **arguments: object) -> d
     return bridge_request(
         "semantic_command", timeout=10, command=command_name,
         match_id=source["match_id"], session_id=source["session_id"],
-        expected_revision=source["revision"], **arguments,
+        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], **arguments,
     )
 
 
@@ -70,6 +72,10 @@ def main() -> int:
     if refused.get("error", {}).get("code") != "corner_market_confirmation_required":
         emit("failure", {"stage": "confirmation_gate", "result": refused})
         return 5
+    # Independent probe: require unchanged entities and consent terms.
+    choices = same_catalog_state(
+        choices, bridge_request("semantic_choices", kind="game_management"),
+    )
     initiated = command(
         choices, "corner_global_energy_market", confirm_corner_market=1,
     )

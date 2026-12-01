@@ -83,7 +83,10 @@ def enumerate_native(operation, **kwargs):
     if operation == 'semantic_snapshot':
         return {'ok': True, 'snapshot': snapshot}
     if operation == 'semantic_choices':
-        return {'ok': True, **identity, 'choices': [{'command': 'set_research_priority', 'priority': 1}]}
+        return {'ok': True, **identity,
+            'choice_binding_id': 'fixture-turn-fence', 'choice_binding_turn': snapshot['turn'],
+            'choice_entity_bindings': {'units': {}, 'bases': {}},
+            'choices': [{'command': 'set_research_priority', 'priority': 1}]}
     raise AssertionError(operation)
 m.TURN_HANDOFF_STATE.clear()
 with patch.object(m, '_call', side_effect=enumerate_native), \

@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from semantic_playthrough import handle_interaction
 from smacx_controller import bridge_request, new_game
 
@@ -20,7 +21,8 @@ def guarded(source: dict[str, Any], command: str, **kwargs: object) -> dict[str,
     return bridge_request(
         "semantic_command", command=command,
         match_id=source["match_id"], session_id=source["session_id"],
-        expected_revision=source["revision"], **kwargs,
+        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], **kwargs,
     )
 
 
@@ -114,6 +116,10 @@ def main() -> int:
     if coordinate_only.get("ok"):
         emit("failure", {"stage": "coordinate_request_accepted", "result": coordinate_only})
         return 10
+    # Independent probe: require unchanged entities and consent terms.
+    choices = same_catalog_state(
+        choices, bridge_request("semantic_choices", kind="unit_actions", unit_id=int(mover["id"])),
+    )
     moved = guarded(
         choices, "move_unit", unit_id=int(mover["id"]),
         target_tile_id=int(move["target_tile_id"]),
@@ -125,7 +131,7 @@ def main() -> int:
         choices, "move_unit", unit_id=int(mover["id"]),
         target_tile_id=int(move["target_tile_id"]),
     )
-    if stale.get("ok") or stale.get("error", {}).get("code") != "stale_state":
+    if stale.get("ok") or stale.get("error", {}).get("code") != "consumed_choice_binding":
         emit("failure", {"stage": "stale_replay", "result": stale})
         return 12
 

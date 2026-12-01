@@ -9,6 +9,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from semantic_playthrough import handle_interaction
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 
@@ -28,6 +29,7 @@ def guarded(source: dict[str, Any], command: str, **arguments: object) -> dict[s
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -108,6 +110,10 @@ def main() -> int:
             destruction_guard_seen = True
 
             if atrocity_expected:
+                # Independent probe: require unchanged entities and consent terms.
+                choices = same_catalog_state(
+                    choices, bridge_request("semantic_choices", kind="interaction"),
+                )
                 refused_atrocity = guarded(
                     choices,
                     "respond_to_base_obliteration",
@@ -120,6 +126,10 @@ def main() -> int:
                     return 6
                 atrocity_guard_seen = True
 
+            # Independent probe: require unchanged entities and consent terms.
+            choices = same_catalog_state(
+                choices, bridge_request("semantic_choices", kind="interaction"),
+            )
             accepted = guarded(
                 choices,
                 "respond_to_base_obliteration",

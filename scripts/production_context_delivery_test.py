@@ -10,6 +10,8 @@ def main():
     identity = {"match_id": "match-production-context", "session_id": "session-context", "revision": "r1"}
     snapshot = {**identity, "turn": 22, "protocol": {"phase": "turn"}}
     catalog = {**identity, "ok": True, "kind": "production", "base_id": 7,
+        "choice_binding_id": "fixture-production-context", "choice_binding_turn": 22,
+        "choice_entity_bindings": {"units": {}, "bases": {"7": 701}},
         "current": {"name": "Colony Pod", "mineral_cost": 30, "minerals_accumulated": 0,
                     "mineral_surplus": 2, "private_extra": "hidden"},
         "hurry": {"legal": True, "affordable": False, "minerals_added": 30,
@@ -23,7 +25,7 @@ def main():
         assert operation in ("semantic_snapshot", "semantic_choices")
         return {"ok": True, "snapshot": snapshot} if operation == "semantic_snapshot" else catalog
     with patch.object(mcp, "_call", side_effect=native), \
-         patch.object(mcp, "_resolve_managed_selectors", return_value=({"base_id": 7}, {"base_reverse": {7: "base-public"}})), \
+         patch.object(mcp, "_resolve_managed_selectors", return_value=({"base_id": 7}, {"base_reverse": {7: "base-public"}, "native_base_handles": {7: 701}})), \
          patch.object(mcp, "_pending_capability_gap", return_value=None), \
          patch.object(mcp, "_match_briefing_gate", return_value=None):
         frame = mcp.smac_choices(kind="production", base_ref="base-public")

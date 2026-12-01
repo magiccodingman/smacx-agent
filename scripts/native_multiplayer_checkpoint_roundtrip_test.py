@@ -30,7 +30,7 @@ def acknowledge_intros():
   if snapshot.get('interaction',{}).get('popup_label') in ('INTRO','SIMULYOU','SIMULWHOSE'):
    options=m._native_request(i,'semantic_choices',kind='interaction',timeout=20)
    assert any(x.get('command')=='acknowledge_popup' for x in options.get('choices',[]))
-   response=m._native_request(i,'semantic_command',command='acknowledge_popup',match_id=options['match_id'],session_id=options['session_id'],expected_revision=options['revision'],timeout=20)
+   response=m._native_request(i,'semantic_command',command='acknowledge_popup',match_id=options['match_id'],session_id=options['session_id'],choice_binding_id=options["choice_binding_id"], expected_revision=options['revision'],timeout=20)
    assert response.get('ok'),response
 try:
  # Reload the untouched source save to avoid resuming paused LAN sockets whose
@@ -53,7 +53,7 @@ try:
  validate_peer_capsules(capsules)
  choices=m._native_request(host,'semantic_choices',kind='game_management',timeout=30)
  assert any(x.get('command')=='save_game' for x in choices.get('choices',[])),choices
- saved=m._native_request(host,'semantic_command',command='save_game',slot=slot,match_id=choices['match_id'],session_id=choices['session_id'],expected_revision=choices['revision'],timeout=30)
+ saved=m._native_request(host,'semantic_command',command='save_game',slot=slot,match_id=choices['match_id'],session_id=choices['session_id'],choice_binding_id=choices["choice_binding_id"], expected_revision=choices['revision'],timeout=30)
  assert saved.get('ok'),saved
  digest=m._checkpoint_save_digest(host,slot)
  for i in ids:

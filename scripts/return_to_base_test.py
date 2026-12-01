@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from semantic_playthrough import handle_interaction
 from smacx_controller import bridge_request, new_game
 
@@ -23,6 +24,7 @@ def command(source: dict[str, Any], name: str, **arguments: object) -> dict[str,
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -110,9 +112,13 @@ def main() -> int:
             choices, "return_to_base", unit_id=unit_id, base_id=base_id + 10000,
         )
         emit("fabricated_guard", fabricated)
-        if fabricated.get("error", {}).get("code") != "invalid_return_base":
+        if fabricated.get("error", {}).get("code") != "choice_entity_changed":
             return 5
 
+        # Independent probe: require unchanged entities and consent terms.
+        choices = same_catalog_state(
+            choices, bridge_request("semantic_choices", kind="unit_actions", unit_id=unit_id),
+        )
         assigned = command(choices, "return_to_base", unit_id=unit_id, base_id=base_id)
         emit("assigned", assigned)
         if not assigned.get("ok") or assigned.get("destination_base_id") != base_id \
@@ -151,7 +157,7 @@ def main() -> int:
 
         stale = command(choices, "return_to_base", unit_id=unit_id, base_id=base_id)
         emit("stale_guard", stale)
-        if stale.get("error", {}).get("code") != "stale_state":
+        if stale.get("error", {}).get("code") != "consumed_choice_binding":
             return 9
 
         emit("pass", {

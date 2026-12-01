@@ -23,6 +23,7 @@ def command(source: dict[str, Any], name: str, **arguments: object) -> dict[str,
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -150,7 +151,7 @@ def main() -> int:
 
         stale = command(scout_choices, "auto_explore_unit", unit_id=scout_id)
         emit("stale_guard", stale)
-        if stale.get("error", {}).get("code") != "stale_state":
+        if stale.get("error", {}).get("code") != "consumed_choice_binding":
             return 9
 
         emit("pass", {

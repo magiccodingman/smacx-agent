@@ -20,7 +20,8 @@ def command(source: dict[str, Any], response: str, payment: str = "") -> dict[st
     return bridge_request(
         "semantic_command", timeout=10, command="respond_to_diplomatic_offer",
         match_id=source["match_id"], session_id=source["session_id"],
-        expected_revision=source["revision"], response=response, payment=payment,
+        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], response=response, payment=payment,
     )
 
 
@@ -143,9 +144,7 @@ def main() -> int:
         return 11
 
     stale = command(followup, "reject")
-    if stale.get("ok") or stale.get("error", {}).get("code") not in {
-        "stale_state", "wrong_choice_phase", "popup_transition_pending",
-    }:
+    if stale.get("ok") or stale.get("error", {}).get("code") not in {"consumed_choice_binding"}:
         emit("failure", {"stage": "stale_followup", "result": stale})
         return 12
     emit("pass", {

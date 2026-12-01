@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from native_command_guard import catalog_guard, same_catalog_state
 import semantic_playthrough as play
 from smacx_control import ControlPlane
 from smacx_docker import DockerClient
@@ -73,9 +74,10 @@ def main():
                         assert not any(row.get('option')=='cancel_pact' for row in choices['choices'])
                         if wanted=='COUNTER0':
                             assert not any(row.get('command')=='give_energy_gift' for row in choices['choices'])
-                            rejected=call('semantic_command',match_id=choices['match_id'],session_id=choices['session_id'],expected_revision=choices['revision'],command='give_energy_gift',amount=125)
+                            rejected=call('semantic_command',**catalog_guard(choices),command='give_energy_gift',amount=125)
                             assert not rejected.get('ok'),rejected
-                    args=dict(match_id=choices['match_id'],session_id=choices['session_id'],expected_revision=choices['revision'],command='choose_diplomacy_option',option=name)
+                            choices=same_catalog_state(choices,call('semantic_choices',kind='interaction'))
+                    args=dict(**catalog_guard(choices),command='choose_diplomacy_option',option=name)
                     result=call('semantic_command',**args)
                     assert result.get('ok'),result
                     if label==wanted:

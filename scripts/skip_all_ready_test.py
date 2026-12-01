@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import catalog_guard, same_catalog_state
 from smacx_controller import bridge_request, new_game
 from semantic_playthrough import handle_interaction
 
@@ -70,6 +71,7 @@ def main() -> int:
         "match_id": choices["match_id"],
         "session_id": choices["session_id"],
         "expected_revision": choices["revision"],
+        "choice_binding_id": choices["choice_binding_id"],
     }
     unconfirmed = bridge_request(
         "semantic_command", command="skip_all_ready_units",
@@ -79,6 +81,11 @@ def main() -> int:
             != "skip_all_confirmation_required":
         return fail("unconfirmed_not_rejected", result=unconfirmed)
 
+    # Independent probe: require unchanged entities and consent terms.
+    choices = same_catalog_state(
+        choices, bridge_request("semantic_choices", kind="game_management"),
+    )
+    guard = catalog_guard(choices)
     wrong_count = bridge_request(
         "semantic_command", command="skip_all_ready_units",
         ready_unit_count=ready_count + 1, confirm_skip_all_ready=1, **guard,
@@ -93,6 +100,11 @@ def main() -> int:
                 for item in unchanged.get("ready_unit_refs", [])] != expected_refs:
         return fail("rejection_mutated_state", before=snapshot, after=unchanged)
 
+    # Independent probe: require unchanged entities and consent terms.
+    choices = same_catalog_state(
+        choices, bridge_request("semantic_choices", kind="game_management"),
+    )
+    guard = catalog_guard(choices)
     applied = bridge_request(
         "semantic_command", command="skip_all_ready_units",
         ready_unit_count=ready_count, confirm_skip_all_ready=1, **guard,
@@ -123,7 +135,7 @@ def main() -> int:
         "semantic_command", command="skip_all_ready_units",
         ready_unit_count=ready_count, confirm_skip_all_ready=1, **guard,
     )
-    if stale.get("ok") or stale.get("error", {}).get("code") != "stale_state":
+    if stale.get("ok") or stale.get("error", {}).get("code") != "consumed_choice_binding":
         return fail("stale_replay_not_rejected", result=stale)
 
     emit("passed", {

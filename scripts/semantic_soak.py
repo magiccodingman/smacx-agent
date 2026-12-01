@@ -8,6 +8,7 @@ import json
 import sys
 import time
 
+from native_command_guard import catalog_guard, same_catalog_state, same_selected_unit, same_snapshot_catalog
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 from semantic_playthrough import handle_interaction
 
@@ -52,11 +53,6 @@ def main() -> int:
         turn = snapshot.get("turn", -1)
         interaction = snapshot.get("interaction", {})
         kind = interaction.get("kind")
-        guard = {
-            "match_id": snapshot.get("match_id", ""),
-            "session_id": snapshot.get("session_id", ""),
-            "expected_revision": snapshot.get("revision", ""),
-        }
         if turn != previous_turn:
             show("turn", snapshot)
             previous_turn = turn
@@ -66,19 +62,29 @@ def main() -> int:
 
         if kind == "popup":
             if not guards_tested and interaction.get("popup_label") == "PLANETFALL":
+                original = same_snapshot_catalog(
+                    snapshot, bridge_request("semantic_choices", kind="interaction")
+                )
+                guard = catalog_guard(original)
                 wrong_session = bridge_request(
                     "semantic_command",
                     command="acknowledge_popup",
                     match_id=guard["match_id"],
                     session_id="session-does-not-exist",
                     expected_revision=guard["expected_revision"],
+                    choice_binding_id=guard["choice_binding_id"],
                 )
+                original = same_catalog_state(
+                    original, bridge_request("semantic_choices", kind="interaction")
+                )
+                guard = catalog_guard(original)
                 stale = bridge_request(
                     "semantic_command",
                     command="acknowledge_popup",
                     match_id=guard["match_id"],
                     session_id=guard["session_id"],
                     expected_revision="stale-revision",
+                    choice_binding_id=guard["choice_binding_id"],
                 )
                 show("guard_wrong_session", wrong_session)
                 show("guard_stale_revision", stale)
@@ -89,6 +95,7 @@ def main() -> int:
                     return 6
                 guards_tested = True
             choices = bridge_request("semantic_choices", kind="interaction")
+            guard = catalog_guard(choices)
             show("interaction_choices", choices)
             options = choices.get("choices", [])
             commands = [option for option in options if option.get("command")]
@@ -125,6 +132,10 @@ def main() -> int:
             return 3
 
         if kind == "first_base_name":
+            choices = same_snapshot_catalog(
+                snapshot, bridge_request("semantic_choices", kind="interaction")
+            )
+            guard = catalog_guard(choices)
             show(
                 "command",
                 bridge_request("semantic_command", command="set_first_base_name", name="Semantic Dawn", **guard),
@@ -143,6 +154,7 @@ def main() -> int:
 
         if not allocation_tested:
             choices = bridge_request("semantic_choices", kind="energy_allocation")
+            guard = catalog_guard(choices)
             show("energy_allocation_choices", choices)
             invalid = bridge_request(
                 "semantic_command", command="set_energy_allocation",
@@ -152,6 +164,10 @@ def main() -> int:
             if invalid.get("error", {}).get("code") != "invalid_energy_allocation":
                 show("contract_failure", {"invalid_allocation": invalid})
                 return 6
+            choices = same_catalog_state(
+                choices, bridge_request("semantic_choices", kind="energy_allocation")
+            )
+            guard = catalog_guard(choices)
             result = bridge_request(
                 "semantic_command", command="set_energy_allocation",
                 economy=4, psych=0, labs=6, **guard,
@@ -167,6 +183,13 @@ def main() -> int:
         units = bridge_request("list_units", scope="own", limit=300).get("items", [])
         ready = next((unit for unit in units if unit.get("ready")), None)
         if ready is not None:
+            choices = same_snapshot_catalog(snapshot, bridge_request(
+                "semantic_choices", kind="unit_actions", unit_id=ready["id"]
+            ))
+            same_selected_unit(ready, choices)
+            assert any(row.get("command") == "skip_unit" and row.get("unit_id") == ready["id"]
+                       for row in choices.get("choices", [])), choices
+            guard = catalog_guard(choices)
             try:
                 result = bridge_request(
                     "semantic_command", timeout=8, command="skip_unit", unit_id=ready["id"], **guard
@@ -186,6 +209,10 @@ def main() -> int:
         if snapshot.get("faction", {}).get("ready_units", 0):
             show("gap", {"reason": "ready_unit_not_semantically_selected", "snapshot": snapshot, "units": units})
             return 3
+        choices = same_snapshot_catalog(
+            snapshot, bridge_request("semantic_choices", kind="game_management")
+        )
+        guard = catalog_guard(choices)
         try:
             result = bridge_request("semantic_command", timeout=8, command="end_turn", **guard)
             if not result.get("ok"):

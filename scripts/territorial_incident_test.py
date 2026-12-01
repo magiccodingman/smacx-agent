@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 from semantic_playthrough import handle_interaction
 
@@ -23,6 +24,7 @@ def command(source: dict[str, Any], **arguments: object) -> dict[str, Any]:
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -154,6 +156,10 @@ def main() -> int:
     if refused.get("error", {}).get("code") != "hostility_confirmation_required":
         emit("failure", {"stage": "confirmation_gate", "result": refused})
         return 10
+    # Independent probe: require unchanged entities and consent terms.
+    incident = same_catalog_state(
+        incident, bridge_request("semantic_choices", kind="interaction"),
+    )
     cancelled = command(incident, command="respond_to_territorial_incident", response="cancel")
     action = wait_action(int(queued.get("action_id", -1)), deadline)
     emit("cancelled", {"result": cancelled, "action": action})

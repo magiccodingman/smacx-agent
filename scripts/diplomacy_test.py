@@ -9,6 +9,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_snapshot_catalog
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 from semantic_playthrough import choose_land_move, handle_interaction, move_and_confirm
 
@@ -23,7 +24,7 @@ def command(source: dict[str, Any], **arguments: object) -> dict[str, Any]:
         timeout=10,
         match_id=source["match_id"],
         session_id=source["session_id"],
-        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], expected_revision=source["revision"],
         **arguments,
     )
 
@@ -118,7 +119,10 @@ def main() -> int:
                     )
                     command(unit_choices, command="skip_unit", unit_id=any_ready["id"])
                     continue
-                result = command(snapshot, command="end_turn")
+                management = same_snapshot_catalog(
+                    snapshot, bridge_request("semantic_choices", kind="game_management")
+                )
+                result = command(management, command="end_turn")
                 if not result.get("ok") and result.get("error", {}).get("code") not in {
                     "stale_state", "wrong_choice_phase", "units_still_ready",
                 }:

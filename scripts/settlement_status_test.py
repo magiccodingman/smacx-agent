@@ -20,7 +20,8 @@ def command(choices: dict[str, Any], name: str, **arguments: object) -> dict[str
     return bridge_request(
         "semantic_command", timeout=10, command=name,
         match_id=choices["match_id"], session_id=choices["session_id"],
-        expected_revision=choices["revision"], **arguments,
+        expected_revision=choices["revision"],
+        choice_binding_id=choices["choice_binding_id"], **arguments,
     )
 
 

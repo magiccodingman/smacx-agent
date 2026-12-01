@@ -20,7 +20,8 @@ def command(source: dict[str, Any], **arguments: object) -> dict[str, Any]:
     return bridge_request(
         "semantic_command", timeout=12,
         match_id=source["match_id"], session_id=source["session_id"],
-        expected_revision=source["revision"], **arguments,
+        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], **arguments,
     )
 
 
@@ -160,9 +161,7 @@ def main() -> int:
     duplicate = command(notice, command="acknowledge_popup")
     duplicate_code = duplicate.get("error", {}).get("code")
     if not acknowledged.get("ok") or duplicate.get("ok") \
-            or duplicate_code not in {
-                "stale_state", "popup_transition_pending", "popup_unavailable",
-            }:
+            or duplicate_code not in {"consumed_choice_binding"}:
         emit("failure", {"stage": "notice_guard", "acknowledged": acknowledged,
                          "duplicate": duplicate})
         return 6

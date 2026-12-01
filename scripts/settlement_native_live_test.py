@@ -59,7 +59,7 @@ def main():
                 frame = call('semantic_choices', kind='unit_actions', unit_id=colony['id'])
                 assert any(c.get('command') == 'found_base' for c in frame['choices']), frame
                 action = call('semantic_command', command='found_base', unit_id=colony['id'],
-                    match_id=frame['match_id'], session_id=frame['session_id'], expected_revision=frame['revision'])
+                    match_id=frame['match_id'], session_id=frame['session_id'], choice_binding_id=frame["choice_binding_id"], expected_revision=frame['revision'])
                 assert action.get('ok'), action
                 for _ in range(80):
                     bases = call('perspective_world_page',domain='bases',cursor=0,limit=64)['items']

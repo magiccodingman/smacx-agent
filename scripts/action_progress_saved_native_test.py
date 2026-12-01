@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+from native_command_guard import catalog_guard
 from smacx_control import ControlPlane
 from smacx_docker import DockerClient
 from smacx_store import SmacxStore, MemoryScope
@@ -54,10 +55,9 @@ for item in [Path("/isolated"), *Path("/isolated").rglob("*")]: os.chown(item,ow
                 return manager._native_request(worker["instance_id"],op,timeout=30,**args)
             def snapshot():
                 return call("semantic_snapshot")["snapshot"]
-            def execute(choice):
-                snap=snapshot()
+            def execute(catalog, choice):
                 args={k:v for k,v in choice.items() if k in ("command","unit_id","base_id","target_tile_id","response")}
-                result=call("semantic_command",match_id=snap["match_id"],session_id=snap["session_id"],expected_revision=snap["revision"],**args)
+                result=call("semantic_command",**catalog_guard(catalog),**args)
                 if result.get("queued"):
                     for _ in range(80):
                         result_status=call("action_status",action_id=result["action_id"])
@@ -71,12 +71,13 @@ for item in [Path("/isolated"), *Path("/isolated").rglob("*")]: os.chown(item,ow
             while time.monotonic()<deadline:
                 snap=snapshot()
                 if snap.get("protocol",{}).get("phase")=="turn": break
-                choices=call("semantic_choices",kind="interaction").get("choices",[])
+                catalog=call("semantic_choices",kind="interaction")
+                choices=catalog.get("choices",[])
                 safe=[c for c in choices if c.get("command") in ("acknowledge_popup","continue_game")]
                 if not safe:
                     emit("unhandled",protocol=snap.get("protocol"),interaction=snap.get("interaction"),choices=choices)
                     raise AssertionError("replay requires an explicit interaction handler")
-                execute(safe[0])
+                execute(catalog, safe[0])
             units=call("list_units",scope="own",limit=300).get("items",[])
             emit("loaded",turn=snap.get("turn"),ready=snap.get("ready_unit_refs"),
                 units=[{k:u.get(k) for k in ("id","name","tile_id","hp","moves_remaining","movement_scale","order_name","ready")} for u in units])
@@ -89,7 +90,7 @@ for item in [Path("/isolated"), *Path("/isolated").rglob("*")]: os.chown(item,ow
                 if choice is None:
                     emit("not_offered",command=action,target=target)
                     continue
-                execute(choice)
+                execute(catalog, choice)
                 emit("after",turn=snapshot().get("turn"),ready=snapshot().get("ready_unit_refs"))
             emit("replay_complete")
         finally:
