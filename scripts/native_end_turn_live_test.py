@@ -85,11 +85,11 @@ def main():
                     assert not after['interaction']['engine_state']['base_window_visible']
                     assert call('list_units', scope='own', limit=256)['items'] == before_units
                     assert call('list_bases', scope='own', limit=256)['items'] == before_bases
-                    stale = play.command(choices, 'close_base_management', base_id=action['base_id'])
-                    assert stale.get('error', {}).get('code') == 'stale_state', stale
+                    duplicate = play.command(choices, 'close_base_management', base_id=action['base_id'])
+                    assert duplicate.get('error', {}).get('code') == 'consumed_choice_binding', duplicate
                     base_screen_verified = True
                     print(json.dumps({'event': 'base_screen_verified', 'turn': after['turn'],
-                        'receipt': closed, 'stale_receipt': stale}), flush=True)
+                        'receipt': closed, 'duplicate_receipt': duplicate}), flush=True)
                 if start is None:
                     setup = call('test_managed_action_fixture', phase='diagnostics_explicit_turn_boundary')
                     assert setup.get('ok'), setup
