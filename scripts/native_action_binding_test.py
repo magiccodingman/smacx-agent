@@ -18,6 +18,7 @@ int main() {
     State selected;
     selected.match = "match"; selected.session = "session";
     selected.turn = 10; selected.faction = 1; selected.revision = "fair-r1";
+    selected.active_faction = 1;
     selected.units[15] = Entity(100, 1);
     selected.units[16] = Entity(200, 1);
     selected.units[20] = Entity(300, 2);
@@ -48,6 +49,8 @@ int main() {
     assert(!strcmp(validate(selected, changed, subjects, false), "choice_turn_changed"));
     changed = selected; changed.faction = 2;
     assert(!strcmp(validate(selected, changed, subjects, false), "choice_turn_changed"));
+    changed = selected; changed.active_faction = 2;
+    assert(!strcmp(validate(selected, changed, subjects, false), "choice_turn_changed"));
     changed = selected; changed.session = "recovered";
     assert(!strcmp(validate(selected, changed, subjects, false), "wrong_game_identity"));
     changed = selected; changed.units[20].faction = 1;
@@ -73,7 +76,7 @@ with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp) / "guard"
     source.write_text(program)
     subprocess.run(["g++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
-                    "-I", str(root / "bridge/src"), str(source), "-o", str(binary)], check=True)
+                    "-iquote", str(root / "bridge/src"), str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 
 command = native[native.index("std::string semantic_command_response("):]
@@ -90,8 +93,19 @@ messages = native[native.index("bool agent_bridge_handle_message("):]
 assert messages.index("validate_deferred_choice_binding()") < messages.index("if (deferred_destroy_unit_id >= 0)")
 deferred = native[native.index("bool validate_deferred_choice_binding() {"):]
 deferred = deferred[:deferred.index("\n}")]
-assert "current_choice_binding_state(), deferred_action.selectors, true" in deferred
-assert "semantic_choices_response(deferred_action.catalog_request)" in deferred
+assert "deferred_choice_context_error(true, true)" in deferred
+continuation = native[native.index("const char* deferred_choice_context_error("):]
+continuation = continuation[:continuation.index("\n}")]
+assert "current_choice_binding_state(), deferred_action.selectors, require_revision" in continuation
+assert "semantic_choices_response(deferred_action.catalog_request)" in continuation
+development = messages[messages.index("if (deferred_development_unit_id >= 0)"):]
+development = development[:development.index("if (deferred_disband_unit_id >= 0)")]
+lock = development.index("NetDaemon_lock_veh(")
+order = development.index("Vehs[id].order =")
+assert lock < development.index("deferred_choice_context_error(false, true)", lock) < order
+synch = development.index("NetDaemon_await_synch(")
+assert synch < development.index("deferred_choice_context_error(false, true)", synch) < development.index("NetDaemon_action(")
+assert 'deferred_action.status = "outcome_unknown"' in development
 assert 'deferred_action.native_call_attempted = 0' in deferred
 revision = native[native.index("std::string semantic_revision() {"):]
 revision = revision[:revision.index("\n}")]

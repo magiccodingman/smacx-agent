@@ -1789,6 +1789,13 @@ def _await_deferred_action(result: dict, timeout: float = 8.0) -> dict:
             "execution": action or {"action_id": action_id, "status": "pending"},
             "next": "Wait, observe last_deferred_action, and do not queue another command meanwhile.",
         }
+    if action.get("status") == "outcome_unknown":
+        return {**result, "ok": False, "error": {"code": "native_outcome_unknown",
+                "message": "The native action submitted a partial effect before its guarded continuation changed. Reconcile its receipt; do not replay it."},
+                "execution": action, "native_action_executed": None,
+                "execution_status": "outcome_unknown", "accepted_action_id": action_id,
+                "native_queue_accepted": True,
+                "required_next": {"stop_after": True, "reason": "Reconcile the submitted native effect before further mutation."}}
     if action.get("status") == "rejected":
         resolution = str(action.get("resolution") or "")
         command = str(result.get("command") or action.get("command") or "action")

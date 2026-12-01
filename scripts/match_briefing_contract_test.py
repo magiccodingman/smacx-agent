@@ -51,6 +51,9 @@ def main() -> int:
                 return {
                     "ok": True, "match_id": SNAPSHOT["match_id"],
                     "session_id": SNAPSHOT["session_id"], "revision": SNAPSHOT["revision"],
+                    "choice_binding_id": "fixture-native-binding",
+                    "choice_binding_turn": SNAPSHOT["turn"],
+                    "choice_entity_bindings": {"units": {}, "bases": {}},
                     "choices": [{"command": "end_turn"}],
                 }
             if operation == "semantic_command":

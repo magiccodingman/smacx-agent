@@ -769,6 +769,7 @@ struct DeferredActionState {
     agent_action_guard::State binding;
     std::vector<agent_action_guard::Selection> selectors;
     bool binding_pending = false;
+    bool binding_valid = false;
     std::string catalog_request;
     std::string catalog_terms;
 };
@@ -1231,6 +1232,7 @@ int origin_x = -1, int origin_y = -1, int target_x = -1, int target_y = -1) {
     deferred_action.binding = executing_choice_binding;
     deferred_action.selectors = executing_choice_selectors;
     deferred_action.binding_pending = executing_choice_binding_valid;
+    deferred_action.binding_valid = executing_choice_binding_valid;
     deferred_action.catalog_request = executing_choice_catalog_request;
     deferred_action.catalog_terms = executing_choice_catalog_terms;
     append_observation_event("deferred_action_queued", *CurrentTurn,
@@ -5271,6 +5273,7 @@ agent_action_guard::State current_choice_binding_state() {
     if (!game_active()) return state;
     state.turn = *CurrentTurn;
     state.faction = *CurrentPlayerFaction;
+    state.active_faction = *CurrentFaction;
     state.revision = semantic_revision();
     for (int row = 0; row < *VehCount; ++row) {
         const VEH& veh = Vehs[row];
@@ -5372,14 +5375,20 @@ std::string bind_semantic_choices(const std::string& request, const std::string&
     return guarded;
 }
 
+const char* deferred_choice_context_error(bool require_revision, bool check_terms) {
+    if (!deferred_action.binding_valid) return "";
+    const char* error = agent_action_guard::validate(deferred_action.binding,
+        current_choice_binding_state(), deferred_action.selectors, require_revision);
+    if (!*error && check_terms && deferred_action.catalog_terms != normalized_choice_terms(
+            semantic_choices_response(deferred_action.catalog_request))) error = "choice_terms_changed";
+    return error;
+}
+
 bool validate_deferred_choice_binding() {
     if (!deferred_action.binding_pending) return true;
-    // Check once immediately before the native effect begins, not while
-    // polling an effect already submitted to DirectPlay or a modal callback.
-    const char* error = agent_action_guard::validate(deferred_action.binding,
-        current_choice_binding_state(), deferred_action.selectors, true);
-    if (!*error && deferred_action.catalog_terms != normalized_choice_terms(
-            semantic_choices_response(deferred_action.catalog_request))) error = "choice_terms_changed";
+    // Validate immediately before the first native effect. Bridge-owned
+    // yielding continuations separately recheck context before further sends.
+    const char* error = deferred_choice_context_error(true, true);
     deferred_action.binding_pending = false;
     if (!*error) return true;
     deferred_diplomacy_faction_id = deferred_council_faction_id = -1;
@@ -21544,6 +21553,10 @@ bool agent_bridge_handle_message(HWND hwnd, UINT msg) {
                 } else if (!multiplayer_development_eligible(faction, id, former)) {
                     locked_failure = "development_choice_changed_after_lock";
                 }
+                if (!locked_failure) {
+                    const char* context_error = deferred_choice_context_error(false, true);
+                    if (*context_error) locked_failure = context_error;
+                }
                 if (locked_failure) {
                     NetDaemon_unlock_veh(NetState);
                     deferred_development_unit_id = -1;
@@ -21555,8 +21568,23 @@ bool agent_bridge_handle_message(HWND hwnd, UINT msg) {
                 }
                 deferred_action.native_call_attempted = 1;
                 Vehs[id].order = former + VehOrderFormerFirst;
+                // This order assignment belongs to the approved action. Bind
+                // its resulting catalog before either network call can yield.
+                deferred_action.catalog_terms = normalized_choice_terms(
+                    semantic_choices_response(deferred_action.catalog_request));
                 synch_veh(id);
                 NetDaemon_await_synch(NetState);
+                const char* continuation_error = deferred_choice_context_error(false, true);
+                if (*continuation_error) {
+                    NetDaemon_unlock_veh(NetState);
+                    deferred_development_unit_id = -1;
+                    deferred_development_sent = false;
+                    // The order may already have reached DirectPlay. It is
+                    // neither a clean rejection nor proof of completed work.
+                    deferred_action.status = "outcome_unknown";
+                    deferred_action.resolution = std::string(continuation_error) + "_after_order_sync";
+                    return true;
+                }
                 NetDaemon_action(NetState, id, 1);
             }
             // Awaiting native transport is not proof of the resulting effect.

@@ -102,6 +102,19 @@ public sealed class MaintenanceResumeTests
         Assert.True(fixture.Native.Completions <= 1);
     }
 
+    [Fact]
+    public async Task UntaggedPreUpgradeRecoveryStopsBeforeChangingConfiguration()
+    {
+        await using var fixture = await Fixture.CreateAsync("transfer_host", "workers_parked", 3);
+        await fixture.MarkLegacyCheckpointAsync();
+        await fixture.CycleAsync(CancellationToken.None);
+        await fixture.AssertLegacyFailureAsync();
+        Assert.False(fixture.Native.Configured);
+        Assert.Equal(0, fixture.Native.Recoveries);
+        Assert.Equal(0, fixture.Native.CheckpointRequests);
+        Assert.Equal("parked", fixture.Native.NativeStatus);
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly string root;
@@ -174,6 +187,24 @@ public sealed class MaintenanceResumeTests
                 await database.SaveChangesAsync();
             }
             return new Fixture(root, services, native);
+        }
+
+        public async Task MarkLegacyCheckpointAsync()
+        {
+            await using var scope = services.CreateAsyncScope();
+            var database = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            (await database.PortalStableCheckpoints.SingleAsync()).Stability = "three_sample_verified";
+            await database.SaveChangesAsync();
+        }
+
+        public async Task AssertLegacyFailureAsync()
+        {
+            await using var scope = services.CreateAsyncScope();
+            var database = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            Assert.Equal("failed", (await database.PortalGovernanceProposals.SingleAsync()).Status);
+            var operation = await database.PortalMaintenanceOperations.SingleAsync();
+            Assert.Equal("failed", operation.Status);
+            Assert.Contains("legacy_maintenance_checkpoint_requires_operator_recovery", operation.Summary);
         }
 
         public Task CycleAsync(CancellationToken cancellation)

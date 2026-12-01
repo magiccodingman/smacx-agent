@@ -297,6 +297,52 @@ async def publication_barrier(root, count):
             (request["rebuild_id"],)).fetchone()[0] == "completed"
 
 
+async def failed_clear_requires_rebuild(root):
+    for mode in ("timeout", "exception"):
+        store, scope, journal = setup(root / mode)
+        event = belief(journal, scope, "must-repopulate-after-clear")
+        sink = FakeSink()
+        projector = GraphitiProjector(store, sink)
+        assert (await projector.run_once(scope))["complete"]
+        namespace = store.graph_namespace(scope)
+        assert episode_ids(sink, namespace) == [event["event_id"]]
+
+        async def fail_after_delete(_namespace):
+            if mode == "exception":
+                raise RuntimeError("clear response failed after deletion")
+            await asyncio.Event().wait()
+        sink.on_clear = fail_after_delete
+        if mode == "timeout":
+            result = await asyncio.wait_for(
+                projector.rebuild(scope, timeout_seconds=.2), timeout=2)
+            assert result["error"] == "graphiti_rebuild_timeout"
+        else:
+            try:
+                await projector.rebuild(scope)
+            except RuntimeError as error:
+                assert str(error) == "clear response failed after deletion"
+            else:
+                raise AssertionError("clear failure was swallowed")
+        assert sink.episodes == [], "test did not delete the graph before failing"
+        cursor = store.projection_cursor(scope, projector.projector_name)
+        assert cursor["status"] == "rebuild_required"
+        assert cursor["last_event_id"] == event["event_id"]
+
+        # The invalidation survives a projector restart and cannot be mistaken
+        # for an unchanged-head success by ordinary background polling.
+        restarted = GraphitiProjector(store, sink)
+        result = await restarted.run_once(scope)
+        assert not result["ok"] and not result["complete"]
+        assert result["error"] == "graphiti_rebuild_required"
+        assert sink.episodes == []
+
+        sink.on_clear = None
+        complete = await restarted.rebuild(scope)
+        assert complete["complete"] and complete["projected"] == 1
+        assert episode_ids(sink, namespace) == [event["event_id"]]
+        assert store.projection_cursor(scope, restarted.projector_name)["status"] == "ready"
+
+
 async def bounded_deadline_and_yield(root):
     store, scope, journal = setup(root)
     belief(journal, scope, "provider-stall")
@@ -348,6 +394,7 @@ async def exercise(root):
     await publication_barrier(root / "short-barrier", 1)
     await publication_barrier(root / "full-barrier", 50)
     await bounded_deadline_and_yield(root / "deadline")
+    await failed_clear_requires_rebuild(root / "failed-clear")
 
 
 def run_exercise(root):
@@ -380,6 +427,7 @@ def main() -> int:
         "publication_advance_allows_complete_rebuild": True,
         "deadline_and_external_cancellation_bounded": True,
         "skipped_only_batches_yield": True,
+        "failed_clear_requires_explicit_rebuild_after_restart": True,
     }}, separators=(",", ":")))
     return 0
 

@@ -631,6 +631,12 @@ class GraphitiProjector:
             return self._result(scope, timeline, status="superseded",
                                 error="graphiti_timeline_changed")
         cursor = self.store.projection_cursor(scope, self.projector_name, timeline_id=timeline)
+        if cursor.get("status") == "rebuild_required":
+            # A destructive graph clear may have succeeded remotely even if
+            # its await failed. Only an explicit successful rebuild may trust
+            # or replace this cursor; ordinary polling must not skip history.
+            return self._result(scope, timeline, status="error", remaining=True,
+                                error="graphiti_rebuild_required")
         events = self.journal.events_after(
             scope, cursor.get("last_event_id"), timeline_id=timeline, limit=limit,
             through_event_id=through_event_id,
@@ -716,6 +722,18 @@ class GraphitiProjector:
                 from smacx_world_store import WorldStore
                 committed = WorldStore(self.store).committed_cursor(scope, timeline)
                 if self._generation_changed(scope, timeline):
+                    return {**self._result(scope, timeline, status="superseded",
+                                          error="graphiti_timeline_changed"), "rebuild": True}
+                try:
+                    # Invalidate the old completion watermark durably before
+                    # an await that may delete the graph and then time out.
+                    self.store.advance_projection_cursor(
+                        scope, self.projector_name, None, status="rebuild_required",
+                        last_error="graphiti_group_clear_pending",
+                        expected_timeline_id=timeline)
+                except ScopeViolation as changed:
+                    if str(changed) != "projection_timeline_changed":
+                        raise
                     return {**self._result(scope, timeline, status="superseded",
                                           error="graphiti_timeline_changed"), "rebuild": True}
                 await self.sink.clear_group(namespace)

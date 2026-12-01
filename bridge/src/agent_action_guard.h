@@ -20,6 +20,7 @@ struct State {
     std::string revision;
     int turn = -1;
     int faction = -1;
+    int active_faction = -1;
     std::map<int, Entity> units;
     std::map<int, Entity> bases;
 };
@@ -32,7 +33,8 @@ inline const char* validate(const State& selected, const State& current,
 const std::vector<Selection>& selectors, bool require_revision) {
     if (selected.match != current.match || selected.session != current.session)
         return "wrong_game_identity";
-    if (selected.turn != current.turn || selected.faction != current.faction)
+    if (selected.turn != current.turn || selected.faction != current.faction
+    || selected.active_faction != current.active_faction)
         return "choice_turn_changed";
     for (const Selection& selector : selectors) {
         const auto& before = selector.base ? selected.bases : selected.units;

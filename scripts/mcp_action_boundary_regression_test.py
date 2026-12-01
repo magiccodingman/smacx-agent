@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             assert len(command_calls) == 2 and result["error"]["code"] == "decision_conflict"
 
     # Use the real _call transport wrapper and durable marker for these cases.
-    for mode in ("before_send", "reply_lost", "reply_lost_after_rebase", "queued_receipt_lost"):
+    for mode in ("before_send", "reply_lost", "reply_lost_after_rebase", "queued_receipt_lost", "queued_partial_effect"):
         reset(); events.clear()
         identity, did, cid = decision(mode)
         native_calls = []
@@ -130,11 +130,14 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 native_calls.append(dict(arguments))
                 if mode == "reply_lost_after_rebase" and len(native_calls) == 1:
                     return {"ok": False, "error": {"code": "stale_state"}}
-                if mode == "queued_receipt_lost":
+                if mode in {"queued_receipt_lost", "queued_partial_effect"}:
                     return {"ok": True, "command": "skip_unit", "queued": True, "action_id": 73}
                 raise BridgeUnavailable("controlled lost transport",
                                         request_may_have_executed=mode != "before_send")
             if operation == "action_status":
+                if mode == "queued_partial_effect":
+                    return {"ok": True, "action": {"action_id": 73, "status": "outcome_unknown",
+                            "native_call_attempted": True, "resolution": "choice_turn_changed_after_order_sync"}}
                 raise BridgeUnavailable("receipt connection refused", request_may_have_executed=False)
             if operation == "semantic_choices":
                 return {"ok": True, **identity, "revision": "r2",
@@ -164,7 +167,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                     blocked = m.smac_execute_choice(did, cid)
                     assert blocked["error"]["code"] == "native_outcome_unknown"
                     assert len(native_calls) == before
-                if mode == "queued_receipt_lost":
+                if mode in {"queued_receipt_lost", "queued_partial_effect"}:
                     assert result["accepted_action_id"] == 73
 
 reset()

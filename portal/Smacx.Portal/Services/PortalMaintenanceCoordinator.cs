@@ -83,6 +83,17 @@ public sealed class PortalMaintenanceCoordinator(
         }
         try
         {
+            if (operation.CompletedSteps >= 2 &&
+                proposal.Kind is "native_resolution_change" or "continue_without_player" or
+                    "reclaim_player_seat" or "transfer_host")
+            {
+                var paired = await database.PortalStableCheckpoints.AsNoTracking()
+                    .AnyAsync(item => item.OperationId == operation.OperationId &&
+                        item.Stability == "paired_operation_verified", cancellationToken);
+                if (!paired)
+                    throw new InvalidOperationException(
+                        "legacy_maintenance_checkpoint_requires_operator_recovery: This interrupted operation predates checkpoint correlation. Recover the parked campaign with its previous roster, then submit the change again.");
+            }
             operation.Status = "running";
             // CompletedSteps is the durable boundary. Write the phase before a
             // control request; replay only that idempotent step after restart.
