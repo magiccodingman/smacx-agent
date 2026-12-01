@@ -503,10 +503,22 @@ class GraphitiCoreSink:
             await driver.client.select_graph(group_id).delete()
 
     async def search(self, group_id: str, query: str, limit: int) -> list[dict[str, Any]]:
+        base_driver = self._client.driver
+        if group_id not in await base_driver.client.list_graphs():
+            return []
+        # Graphiti's group filter applies inside the selected Falkor database.
+        # The shared client may still point to the root or the last projected scope.
+        driver = base_driver.clone(database=group_id)
+        if driver is not base_driver:
+            # A read must not schedule index creation for a graph being retired.
+            init_task = getattr(driver, "_init_task", None)
+            if init_task is not None:
+                init_task.cancel()
         purpose_token = _EMBEDDING_PURPOSE.set("graphiti_recall")
         try:
             edges = await self._client.search(
                 query=query, group_ids=[group_id], num_results=min(max(limit, 1), 20),
+                driver=driver,
             )
         finally:
             _EMBEDDING_PURPOSE.reset(purpose_token)

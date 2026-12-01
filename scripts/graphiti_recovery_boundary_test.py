@@ -12,9 +12,10 @@ import json
 import multiprocessing
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 
 from smacx_control import ControlPlane
-from smacx_graphiti import GraphitiProjector
+from smacx_graphiti import GraphitiCoreSink, GraphitiProjector
 from smacx_graphiti_worker import RecallBroker, _claim_rebuild, _finish_rebuild
 from smacx_journal import CampaignJournal
 from smacx_store import MemoryScope, SmacxStore, ScopeViolation
@@ -386,7 +387,40 @@ async def bounded_deadline_and_yield(root):
         await heartbeat_task
 
 
+async def recall_selects_falkor_database():
+    class Driver:
+        def __init__(self):
+            self.client = self
+
+        async def list_graphs(self):
+            return ["smacx_retained", "smacx_other"]
+
+        async def build_indices(self):
+            raise AssertionError("recall started graph initialization")
+
+        def clone(self, *, database):
+            return SimpleNamespace(
+                database=database, _init_task=asyncio.create_task(self.build_indices()),
+            )
+
+    class Client:
+        def __init__(self):
+            self.driver = Driver()
+
+        async def search(self, *, query, group_ids, num_results, driver):
+            assert group_ids == [driver.database]
+            assert num_results == 20
+            await asyncio.sleep(0)
+            assert driver._init_task.cancelled()
+            return [SimpleNamespace(fact=f"{driver.database}: {query}")]
+
+    sink = GraphitiCoreSink(Client(), None, None)
+    assert await sink.search("smacx_retired", "treaty", 50) == []
+    recalled = await sink.search("smacx_retained", "treaty", 50)
+    assert [row["fact"] for row in recalled] == ["smacx_retained: treaty"]
+
 async def exercise(root):
+    await recall_selects_falkor_database()
     await inherited_projection(root / "inherited")
     await extraction_generation_fence(root / "late-success", fail=False)
     await extraction_generation_fence(root / "late-failure", fail=True)
@@ -422,6 +456,7 @@ def main() -> int:
         "clear_and_cursor_reset_generation_fenced": True,
         "obsolete_queued_generation_rejected": True,
         "recall_generation_fenced": True,
+        "recall_bound_to_existing_falkor_database": True,
         "short_and_full_publication_barriers_not_complete": True,
         "blocked_rebuild_durably_deferred_without_starvation": True,
         "publication_advance_allows_complete_rebuild": True,
