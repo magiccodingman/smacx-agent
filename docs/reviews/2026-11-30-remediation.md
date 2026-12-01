@@ -93,7 +93,7 @@ Primary regression coverage: `harness_audit_regression_test.py`, plus the existi
 - Hermes compression deferrals are communicated through a structured per-run, per-invocation signal. Model output or an old file cannot itself reset the run. Deferral time and count are bounded, and repeated polling does not renew the deadline. The normal no-progress budget remains meaningful.
 - Microsoft ASP.NET Core and Entity Framework package pins move from 10.0.11 to 10.0.15, with SDK 10.0.115. The first hosted restore exposed advisory errors for the old packages. The newer servicing release restores successfully without suppressing NuGet security auditing. See the [official .NET 10.0.15 release](https://github.com/dotnet/core/blob/main/release-notes/10.0/10.0.15/10.0.15.md), [debugger advisory](https://github.com/advisories/GHSA-g27p-qf6j-c96c), and [SignalR advisory](https://github.com/advisories/GHSA-334f-vvp4-7g6p).
 - A persistent Graphiti projector retains verified prefix-address indexes. The measured 250-event unchanged-head fixture performs **zero event JSON loads** on a warm poll; a single external append requires **two event JSON loads**. These are parsing counts for that fixture, not an end-to-end latency claim.
-- Full replay uses detached cached states with an LRU limit of eight entries. Prefix-address caches are also bounded by entry count.
+- Full replay uses detached cached states with an LRU limit of eight entries. Prefix-address caches are also bounded by entry count. Warm reuse assumes the journal's append-only immutable-file protocol; it is not continuous scanning for out-of-protocol in-place disk edits. Explicit verification, cold replay, and returned payload validation check required bytes.
 - The new CI workflow runs Python/JavaScript contracts, the .NET solution tests, the full Windows bridge build, and an exact source-fingerprint check. The Python runner bounds each script, preserves individual logs and a JSON summary, and prints failure tails directly in the CI log.
 
 The larger directives feature in PR #82 is not merged wholesale into this branch. Its independent campaign-effectiveness evidence remains separate from these reliability repairs. Broad lock restructuring and unmeasured performance changes also remain separate experiments.
@@ -111,7 +111,7 @@ dotnet restore Smacx.Agent.slnx
 dotnet test Smacx.Agent.slnx --no-restore --logger trx
 ```
 
-The runner selects 62 Python scripts and two JavaScript scripts. A script's successful exit represents all its internal assertions, not one test case. Use `--only SCRIPT_NAME` repeatedly for focused diagnosis. Results default to `runtime/audit-validation/`.
+The runner selects 103 Python scripts and two JavaScript scripts, including 41 additional offline MCP suites identified during the native-protocol compatibility pass. A script's successful exit represents all its internal assertions, not one test case. Use `--only SCRIPT_NAME` repeatedly for focused diagnosis. Results default to `runtime/audit-validation/`.
 
 The native CI job installs the i686 MinGW C++ compiler, CMake 3.31.10, and Ninja 1.13.2, then runs:
 
@@ -124,9 +124,20 @@ The engine fingerprint hashes the sorted `bridge/src/*.cpp` and `*.h` files as a
 
 ## Validation record
 
-The initial combined branch run, [46581655887](https://github.com/magiccodingman/smacx-agent/actions/runs/46581655887), passed 222 portal tests, nine knowledge-service tests, and the complete native build. It passed 61 of 64 scripts. The three script failures identified a missing explicit HTTPX test dependency, a fixture missing the new native choice binding, and a C++ test include path that accidentally shadowed the system strings header. Those corrections preserve the production guard and the original test assertions.
+The hardened implementation at `8f8c9a7d89a4a2af9fa79d689fdb8afdea17b70a` passed [run 46582782059](https://github.com/magiccodingman/smacx-agent/actions/runs/46582782059):
 
-The PR checks and final PR description identify the final verified revision and results. Later hardening covers old maintenance checkpoints and uncertain graph clearing; the final branch must rerun the affected suites and the complete CI workflow.
+| Validation | Result |
+| --- | --- |
+| Python regression scripts | 62 passed |
+| JavaScript regression scripts | 2 passed |
+| Portal .NET tests | 223 passed, 0 failed, 0 skipped |
+| Knowledge-service .NET tests | 9 passed, 0 failed, 0 skipped |
+| Windows bridge cross-build | Passed |
+| Exact engine-source fingerprint | Passed |
+
+The verified engine fingerprint is `a99070e93ae3d2c4b91392a31f2342b11d4bad2f3279e9b158c7d27d13d670de`. The final PR checks also cover subsequent acceptance-script and fixture compatibility changes. The PR description identifies the most recent tested revision and its expanded script count.
+
+The first combined run exposed a missing explicit HTTPX test dependency, a fixture missing the new native choice binding, and a C++ test include path that shadowed the system strings header. Those were corrected before the green run, preserving the production guard and test assertions.
 
 An execution-service outage interrupted local work. Exact candidate files were preserved as GitHub blobs and round-trip checked, then validated in GitHub Actions. Some subsequent local attempts also used an incompatible preinstalled MCP version. The isolated hosted job with the pinned dependencies is the reproducible combined validation record; neither file equality nor those incompatible local attempts are counted as passing tests.
 
