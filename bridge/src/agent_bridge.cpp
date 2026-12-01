@@ -4,6 +4,7 @@
 #include <fstream>
 
 #include "agent_bridge.h"
+#include "agent_action_guard.h"
 #include "base.h"
 #include "basewin.h"
 #include "faction.h"
@@ -298,6 +299,26 @@ bool semantic_observation_shadow_ready = false;
 // stable semantic identity without revealing its native array index.
 std::vector<int> semantic_vehicle_handles;
 int next_semantic_vehicle_handle = 1;
+// Base rows compact as well. These handles are strictly private: public base
+// references remain locations and hidden layout never changes action revision.
+std::vector<int> semantic_base_handles;
+int next_semantic_base_handle = 1;
+struct NativeChoiceBinding {
+    agent_action_guard::State state;
+    std::string catalog_request;
+    std::string catalog_terms;
+    DWORD created = 0;
+    int attempts = 0;
+    bool consumed = false;
+};
+std::map<std::string, NativeChoiceBinding> native_choice_bindings;
+agent_action_guard::State executing_choice_binding;
+std::vector<agent_action_guard::Selection> executing_choice_selectors;
+bool executing_choice_binding_valid = false;
+std::string executing_choice_catalog_request;
+std::string executing_choice_catalog_terms;
+bool validate_deferred_choice_binding();
+std::string semantic_choices_response(const std::string& request);
 std::string field_string(const std::string& json, const char* name);
 int field_int(const std::string& json, const char* name, int fallback);
 std::string error_response(const char* error, const char* message);
@@ -325,6 +346,19 @@ int semantic_vehicle_handle(int row) {
     if (!semantic_vehicle_handles[row])
         semantic_vehicle_handles[row] = next_semantic_vehicle_handle++;
     return semantic_vehicle_handles[row];
+}
+
+void ensure_semantic_base_handles() {
+    const size_t count = static_cast<size_t>(std::max(0, *BaseCount));
+    if (semantic_base_handles.size() > count) semantic_base_handles.clear();
+    semantic_base_handles.resize(count, 0);
+}
+
+int semantic_base_handle(int row) {
+    ensure_semantic_base_handles();
+    if (row < 0 || row >= static_cast<int>(semantic_base_handles.size())) return -1;
+    if (!semantic_base_handles[row]) semantic_base_handles[row] = next_semantic_base_handle++;
+    return semantic_base_handles[row];
 }
 
 uint64_t semantic_vehicle_layout_hash() {
@@ -732,6 +766,11 @@ struct DeferredActionState {
     int observed_x;
     int observed_y;
     std::string resolution;
+    agent_action_guard::State binding;
+    std::vector<agent_action_guard::Selection> selectors;
+    bool binding_pending = false;
+    std::string catalog_request;
+    std::string catalog_terms;
 };
 
 DeferredActionState deferred_action = {};
@@ -1189,6 +1228,11 @@ int origin_x = -1, int origin_y = -1, int target_x = -1, int target_y = -1) {
     deferred_action.observed_x = origin_x;
     deferred_action.observed_y = origin_y;
     deferred_action.resolution.clear();
+    deferred_action.binding = executing_choice_binding;
+    deferred_action.selectors = executing_choice_selectors;
+    deferred_action.binding_pending = executing_choice_binding_valid;
+    deferred_action.catalog_request = executing_choice_catalog_request;
+    deferred_action.catalog_terms = executing_choice_catalog_terms;
     append_observation_event("deferred_action_queued", *CurrentTurn,
         static_cast<int>(deferred_action.id), unit_id);
 }
@@ -1330,6 +1374,7 @@ void refresh_deferred_end_turn_state() {
 void CALLBACK deferred_end_turn_timer_proc(HWND, UINT, UINT_PTR timer_id, DWORD) {
     KillTimer(NULL, timer_id);
     deferred_end_turn_timer_id = 0;
+    if (!validate_deferred_choice_binding()) return;
     const int faction_id = deferred_end_turn_faction_id;
     const int source_turn = deferred_end_turn_source_turn;
     const bool actionable = game_active()
@@ -3567,7 +3612,7 @@ bool deferred_native_action_pending() {
     return deferred_diplomacy_faction_id >= 0 || deferred_council_faction_id >= 0
         || deferred_nerve_staple_base_id >= 0 || deferred_obliterate_base_id >= 0
         || deferred_destroy_unit_id >= 0 || deferred_development_unit_id >= 0
-        || deferred_move_unit_id >= 0
+        || deferred_move_unit_id >= 0 || deferred_disband_unit_id >= 0
         || deferred_probe_unit_id >= 0 || deferred_missile_unit_id >= 0
         || pending_council_timer_stage > 0;
 }
@@ -4094,6 +4139,13 @@ bool reviewed_information_popup(const std::string& label) {
     bool resolved_probe_notice = label == "DETECTINFILTRATE" || label == "TOOKENERGY"
         || label == "TOOKNOENERGY" || label == "DECIPHERED1" || label == "STOLEMAP1"
         || label == "PRODVIRUS1" || label == "FACVIRUS1" || label == "GENETICWARFARE1";
+    // probe.cpp chooses MINDCONTROL0/1/2 only from the observing client's
+    // relationship to an already-selected successful probe action. popp_2's
+    // return value is ignored; native ownership/unit transfer continues after
+    // this one-button report is dismissed.
+    bool resolved_mind_control_notice = label.size() == 12
+        && label.compare(0, 11, "MINDCONTROL") == 0
+        && label[11] >= '0' && label[11] <= '2';
     bool resolved_project_notice = label == "BEGINPROJECT" || label == "CHANGEPROJECT"
         || label == "HALTPROJECT" || label == "SURVIVEPROJECT" || label == "DONEPROJECT"
         || label == "SEIZEPROJECT" || label == "LOSEPROJECT";
@@ -4185,7 +4237,8 @@ bool reviewed_information_popup(const std::string& label) {
         || label == "COUNCILHOTVETO" || label == "COUNCILHOTGOVWIN"
         || label == "COUNCILHOTGOVLOSE" || label == "COUNCILHOTGOVNONE"
         || refused_demand_notice || vendetta_statement || resolved_unity_pod || resolved_technology_notice
-        || resolved_probe_notice || resolved_project_notice || resolved_base_capture_notice
+        || resolved_probe_notice || resolved_mind_control_notice
+        || resolved_project_notice || resolved_base_capture_notice
         || resolved_elimination_notice || resolved_diplomacy_notice
         || resolved_commerce_notice || resolved_base_status || resolved_production_notice;
 }
@@ -4797,27 +4850,43 @@ std::string semantic_revision() {
         return veh_id >= 0 && veh_id < *VehCount
             ? semantic_vehicle_handle(veh_id) + 1 : 0;
     };
-    mix(static_cast<uint32_t>(base_ref_token(deferred_nerve_staple_base_id)));
-    mix(static_cast<uint32_t>(base_ref_token(deferred_obliterate_base_id)));
-    mix(static_cast<uint32_t>(unit_ref_token(deferred_obliterate_unit_id)));
+    // Queue intent has stable semantic subjects even if an unseen earlier
+    // row is removed before dispatch. Do not hash a different row occupant.
+    auto queued_unit_ref_token = [&](int row) {
+        if (deferred_action.binding_pending) {
+            const auto entity = deferred_action.binding.units.find(row);
+            return entity != deferred_action.binding.units.end() ? entity->second.handle + 1 : 0;
+        }
+        return unit_ref_token(row);
+    };
+    auto queued_base_ref_token = [&](int row) {
+        if (deferred_action.binding_pending) {
+            const auto entity = deferred_action.binding.bases.find(row);
+            return entity != deferred_action.binding.bases.end() ? entity->second.public_ref : 0;
+        }
+        return base_ref_token(row);
+    };
+    mix(static_cast<uint32_t>(queued_base_ref_token(deferred_nerve_staple_base_id)));
+    mix(static_cast<uint32_t>(queued_base_ref_token(deferred_obliterate_base_id)));
+    mix(static_cast<uint32_t>(queued_unit_ref_token(deferred_obliterate_unit_id)));
     mix(static_cast<uint32_t>(base_ref_token(active_obliterate_base_id)));
     mix(static_cast<uint32_t>(unit_ref_token(active_obliterate_unit_id)));
     mix(static_cast<uint32_t>(active_obliterate_decision + 1));
-    mix(static_cast<uint32_t>(unit_ref_token(deferred_development_unit_id)));
+    mix(static_cast<uint32_t>(queued_unit_ref_token(deferred_development_unit_id)));
     mix(static_cast<uint32_t>(deferred_development_former_id + 2));
-    mix(static_cast<uint32_t>(unit_ref_token(deferred_disband_unit_id)));
+    mix(static_cast<uint32_t>(queued_unit_ref_token(deferred_disband_unit_id)));
     mix(static_cast<uint32_t>(unit_ref_token(active_disband_unit_id)));
     mix(static_cast<uint32_t>(active_disband_decision + 1));
-    mix(static_cast<uint32_t>(unit_ref_token(deferred_destroy_unit_id)));
-    mix(static_cast<uint32_t>(unit_ref_token(deferred_destroy_former_id)));
+    mix(static_cast<uint32_t>(queued_unit_ref_token(deferred_destroy_unit_id)));
+    mix(static_cast<uint32_t>(deferred_destroy_former_id + 2));
     mix(static_cast<uint32_t>(deferred_destroy_owner_id + 2));
     mix(static_cast<uint32_t>(deferred_destroy_hostility_confirmed));
-    mix(static_cast<uint32_t>(unit_ref_token(deferred_move_unit_id)));
-    mix(static_cast<uint32_t>(unit_ref_token(deferred_probe_unit_id)));
-    mix(static_cast<uint32_t>(base_ref_token(deferred_probe_base_id)));
-    mix(static_cast<uint32_t>(unit_ref_token(deferred_probe_target_unit_id)));
+    mix(static_cast<uint32_t>(queued_unit_ref_token(deferred_move_unit_id)));
+    mix(static_cast<uint32_t>(queued_unit_ref_token(deferred_probe_unit_id)));
+    mix(static_cast<uint32_t>(queued_base_ref_token(deferred_probe_base_id)));
+    mix(static_cast<uint32_t>(queued_unit_ref_token(deferred_probe_target_unit_id)));
     mix(static_cast<uint32_t>(deferred_probe_action_id + 2));
-    mix(static_cast<uint32_t>(unit_ref_token(deferred_missile_unit_id)));
+    mix(static_cast<uint32_t>(queued_unit_ref_token(deferred_missile_unit_id)));
     mix(static_cast<uint32_t>(deferred_missile_x + 1));
     mix(static_cast<uint32_t>(deferred_missile_y + 1));
     mix(static_cast<uint32_t>(unit_ref_token(active_probe_unit_id)));
@@ -5195,6 +5264,143 @@ std::string observation_feed_response(const std::string& request) {
     return out.str();
 }
 
+agent_action_guard::State current_choice_binding_state() {
+    agent_action_guard::State state;
+    state.match = agent_match_id;
+    state.session = agent_session_id;
+    if (!game_active()) return state;
+    state.turn = *CurrentTurn;
+    state.faction = *CurrentPlayerFaction;
+    state.revision = semantic_revision();
+    for (int row = 0; row < *VehCount; ++row) {
+        const VEH& veh = Vehs[row];
+        if (veh.faction_id == state.faction || (veh.visibility & (1 << state.faction)))
+            state.units[row] = agent_action_guard::Entity(semantic_vehicle_handle(row), veh.faction_id);
+    }
+    for (int row = 0; row < *BaseCount; ++row) {
+        const BASE& base = Bases[row];
+        MAP* square = mapsq(base.x, base.y);
+        if (base.faction_id == state.faction || (square && square->is_visible(state.faction)))
+            state.bases[row] = agent_action_guard::Entity(semantic_base_handle(row), base.faction_id,
+                semantic_tile_id(base.x, base.y) + 1);
+    }
+    return state;
+}
+
+std::vector<agent_action_guard::Selection> choice_binding_selectors(const std::string& request) {
+    std::vector<agent_action_guard::Selection> selectors;
+    for (const char* key : {"unit_id", "target_unit_id", "transport_unit_id"}) {
+        const int row = field_int(request, key, -1);
+        if (row >= 0) selectors.push_back(agent_action_guard::Selection(false, row));
+    }
+    for (const char* key : {"base_id", "target_base_id", "source_base_id", "destination_base_id"}) {
+        const int row = field_int(request, key, -1);
+        if (row >= 0) selectors.push_back(agent_action_guard::Selection(true, row));
+    }
+    return selectors;
+}
+
+std::string normalized_choice_terms(const std::string& catalog) {
+    // All native-authored consent evidence is retained. Only the optimistic
+    // revision token is incidental; an unrelated changed choice can cause a
+    // conservative rejection, never acceptance of changed prices or risks.
+    std::string terms = catalog;
+    const std::string key = "\"revision\":";
+    const size_t field = terms.find(key);
+    if (field == std::string::npos) return terms;
+    const size_t first = terms.find('"', field + key.size());
+    const size_t last = first == std::string::npos ? first : terms.find('"', first + 1);
+    if (first != std::string::npos && last != std::string::npos)
+        terms.replace(first, last - first + 1, "\"bound-revision\"");
+    return terms;
+}
+
+std::string bind_semantic_choices(const std::string& request, const std::string& response) {
+    if (response.compare(0, 10, "{\"ok\":true") != 0) return response;
+    NativeChoiceBinding binding;
+    binding.state = current_choice_binding_state();
+    binding.created = GetTickCount();
+    binding.catalog_request = request;
+    binding.catalog_terms = normalized_choice_terms(response);
+    if (field_string(response, "revision") != binding.state.revision)
+        return error_response("stale_state", "The choice catalog changed during enumeration. Observe again.");
+    // Only catalogs issue leases; high-frequency observation/receipt polling
+    // cannot evict a decision while the provider is thinking.
+    for (auto it = native_choice_bindings.begin(); it != native_choice_bindings.end();) {
+        if (static_cast<DWORD>(binding.created - it->second.created) > 1800000)
+            it = native_choice_bindings.erase(it);
+        else ++it;
+    }
+    while (native_choice_bindings.size() >= 256) {
+        auto oldest = native_choice_bindings.begin();
+        for (auto it = native_choice_bindings.begin(); it != native_choice_bindings.end(); ++it)
+            if (static_cast<DWORD>(binding.created - it->second.created)
+                > static_cast<DWORD>(binding.created - oldest->second.created)) oldest = it;
+        native_choice_bindings.erase(oldest);
+    }
+    HCRYPTPROV provider = 0;
+    BYTE random[16] = {};
+    if (!CryptAcquireContext(&provider, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT))
+        return error_response("choice_binding_unavailable", "Could not create a private native choice binding.");
+    const bool generated = CryptGenRandom(provider, sizeof(random), random) != 0;
+    CryptReleaseContext(provider, 0);
+    if (!generated) return error_response("choice_binding_unavailable", "Could not create a private native choice binding.");
+    const char* digits = "0123456789abcdef";
+    std::string id = "native-choice-";
+    for (BYTE byte : random) { id += digits[byte >> 4]; id += digits[byte & 15]; }
+    native_choice_bindings[id] = binding;
+    std::ostringstream metadata;
+    metadata << "\"choice_binding_id\":" << json_string(id.c_str())
+        << ",\"choice_binding_turn\":" << binding.state.turn
+        << ",\"choice_entity_bindings\":{\"units\":{";
+    bool comma = false;
+    for (const auto& entity : binding.state.units) {
+        if (comma) metadata << ',';
+        comma = true;
+        metadata << json_string(std::to_string(entity.first).c_str()) << ':' << entity.second.handle;
+    }
+    metadata << "},\"bases\":{";
+    comma = false;
+    for (const auto& entity : binding.state.bases) {
+        if (comma) metadata << ',';
+        comma = true;
+        metadata << json_string(std::to_string(entity.first).c_str()) << ':' << entity.second.handle;
+    }
+    metadata << "}}";
+    std::string guarded = response;
+    guarded.insert(10, "," + metadata.str());
+    return guarded;
+}
+
+bool validate_deferred_choice_binding() {
+    if (!deferred_action.binding_pending) return true;
+    // Check once immediately before the native effect begins, not while
+    // polling an effect already submitted to DirectPlay or a modal callback.
+    const char* error = agent_action_guard::validate(deferred_action.binding,
+        current_choice_binding_state(), deferred_action.selectors, true);
+    if (!*error && deferred_action.catalog_terms != normalized_choice_terms(
+            semantic_choices_response(deferred_action.catalog_request))) error = "choice_terms_changed";
+    deferred_action.binding_pending = false;
+    if (!*error) return true;
+    deferred_diplomacy_faction_id = deferred_council_faction_id = -1;
+    deferred_end_turn_faction_id = deferred_end_turn_source_turn = -1;
+    deferred_nerve_staple_base_id = deferred_obliterate_base_id = deferred_obliterate_unit_id = -1;
+    deferred_destroy_unit_id = deferred_destroy_former_id = -1;
+    deferred_development_unit_id = deferred_development_former_id = -1;
+    deferred_development_sent = false;
+    deferred_disband_unit_id = deferred_move_unit_id = -1;
+    deferred_probe_unit_id = deferred_probe_base_id = deferred_probe_target_unit_id = -1;
+    deferred_missile_unit_id = -1;
+    if (deferred_end_turn_timer_id) {
+        KillTimer(NULL, deferred_end_turn_timer_id);
+        deferred_end_turn_timer_id = 0;
+    }
+    deferred_action.status = "rejected";
+    deferred_action.native_call_attempted = 0;
+    deferred_action.resolution = error;
+    return false;
+}
+
 std::string validate_semantic_guard(const std::string& request) {
     std::string session = field_string(request, "session_id");
     std::string match = field_string(request, "match_id");
@@ -5209,12 +5415,35 @@ std::string validate_semantic_guard(const std::string& request) {
             "\"current_match_id\":") + json_string(agent_match_id.c_str())
             + ",\"current_session_id\":" + json_string(agent_session_id.c_str()) + '}';
     }
+    const std::string binding_id = field_string(request, "choice_binding_id");
+    auto found = native_choice_bindings.find(binding_id);
+    if (binding_id.empty() || found == native_choice_bindings.end())
+        return error_response("missing_choice_binding", "A fresh native choice catalog binding is required.");
+    NativeChoiceBinding& binding = found->second;
+    if (static_cast<DWORD>(GetTickCount() - binding.created) > 1800000)
+        return error_response("expired_choice_binding", "The native choice binding expired. Obtain a fresh decision.");
+    if (binding.consumed || binding.attempts >= 2)
+        return error_response("consumed_choice_binding", "This native choice has already used its execution budget.");
+    ++binding.attempts;
+    const agent_action_guard::State current_state = current_choice_binding_state();
+    const auto selectors = choice_binding_selectors(request);
+    const char* binding_error = agent_action_guard::validate(binding.state, current_state, selectors, false);
+    if (*binding_error) return error_response(binding_error,
+        "The selected turn or stable entity no longer matches this choice. Obtain a fresh decision.");
+    if (binding.catalog_terms != normalized_choice_terms(semantic_choices_response(binding.catalog_request)))
+        return error_response("choice_terms_changed", "The native consent terms changed. Obtain a fresh decision.");
     std::string current = semantic_revision();
     if (expected != current) {
         return std::string("{\"ok\":false,\"error\":{\"code\":\"stale_state\","
             "\"message\":\"Fair game state changed after observation; inspect a fresh snapshot and choices.\"},"
             "\"current_revision\":") + json_string(current.c_str()) + '}';
     }
+    executing_choice_binding = binding.state;
+    executing_choice_binding.revision = current;
+    executing_choice_selectors = selectors;
+    executing_choice_binding_valid = true;
+    executing_choice_catalog_request = binding.catalog_request;
+    executing_choice_catalog_terms = binding.catalog_terms;
     return "";
 }
 
@@ -10609,7 +10838,8 @@ std::string perspective_world_page_response(const std::string& request) {
             const bool visible = square && square->is_visible(faction_id);
             if (!owned && !visible) continue;
             if (emitted++) out << ',';
-            out << "{\"id\":" << index << ",\"base_ref\":\"base-location-"
+            out << "{\"id\":" << index << ",\"native_identity_handle\":" << semantic_base_handle(index)
+                << ",\"base_ref\":\"base-location-"
                 << semantic_tile_id(base.x, base.y) << "\",\"tile_id\":"
                 << semantic_tile_id(base.x, base.y) << ",\"owned\":"
                 << (owned ? "true" : "false") << ",\"visible_now\":"
@@ -10713,7 +10943,7 @@ std::string perspective_world_page_response(const std::string& request) {
                     && (veh_cargo(candidate) > 0 || semantic_aircraft_boarded_on(index, candidate)))
                     page_boarded_on = candidate;
             }
-            out << "{\"id\":" << index
+            out << "{\"id\":" << index << ",\"native_identity_handle\":" << stable_handle
                 << ",\"own_unit_ref\":";
             if (owned) out << json_string(
                 (std::string("own-unit-") + std::to_string(stable_handle)).c_str());
@@ -14326,6 +14556,21 @@ std::string semantic_choices_response(const std::string& request) {
                     "\"sunspot_duration\":" << duration
                     << ",\"sunspots_active\":" << (duration > 0 ? "true" : "false")
                     << ",\"meaning\":\"The engine committed the shared sunspot duration before opening this local notice. Acknowledgement only closes presentation; use the current ecology field for subsequent decisions.\"}";
+            }
+            if (!strcmp(label, "MINDCONTROL0") || !strcmp(label, "MINDCONTROL1")
+            || !strcmp(label, "MINDCONTROL2")) {
+                const char* roles[] = {"attacker", "former_owner", "observer"};
+                out << ",{\"id\":\"probe:mind_control_context\","
+                    "\"kind\":\"information\",\"event\":\"base_mind_control_reported\","
+                    "\"viewer_role\":" << json_string(roles[label[11] - '0'])
+                    << ",\"attacker_title\":" << json_string(agent_popup_parse_string(0))
+                    << ",\"attacker_leader_name\":" << json_string(agent_popup_parse_string(1))
+                    << ",\"attacker_faction_noun\":" << json_string(agent_popup_parse_string(2))
+                    << ",\"base_name\":" << json_string(agent_popup_parse_string(3))
+                    << ",\"former_owner_title\":" << json_string(agent_popup_parse_string(4))
+                    << ",\"former_owner_leader_name\":" << json_string(agent_popup_parse_string(5))
+                    << ",\"effect_status\":\"native_resolution_pending_after_acknowledgement\","
+                    "\"meaning\":\"The engine reports a successful base mind-control action. Dismissal offers no alternative and resumes the already-selected native action; verify resulting base ownership and nearby unit ownership afterward.\"}";
             }
             if ((!strcmp(label, "CALLSCOUNCIL") || !strncmp(label, "COUNCILHOT", 10))
             && CouncilProposal[faction_id] >= 0 && CouncilProposal[faction_id] < MaxProposalNum) {
@@ -18431,7 +18676,6 @@ std::string semantic_command_response(const std::string& request) {
         deferred_move_x = x;
         deferred_move_y = y;
         begin_deferred_action("disembark_unit", veh_id, veh.x, veh.y, x, y);
-        veh_wake(veh_id);
         if (!PostMessage(game_window, WM_SMACX_AGENT_DEFERRED, 0, 0)) {
             deferred_move_unit_id = -1;
             deferred_move_direction = -1;
@@ -20217,11 +20461,24 @@ std::string execute_request(const std::string& request) {
         refresh_deferred_end_turn_state();
         return deferred_action_response(static_cast<uint32_t>(field_int(request, "action_id", 0)));
     }
-    if (op == "semantic_choices") return semantic_choices_response(request);
+    if (op == "semantic_choices") return bind_semantic_choices(request, semantic_choices_response(request));
     if (op == "semantic_command") {
+        executing_choice_binding_valid = false;
+        const uint32_t previous_action_id = deferred_action.id;
+        auto clear_executing_binding = cleanup_handler([&] { executing_choice_binding_valid = false; });
         std::string response = semantic_command_response(request);
+        auto binding = native_choice_bindings.find(field_string(request, "choice_binding_id"));
+        if (binding != native_choice_bindings.end() && field_string(response, "code") != "stale_state")
+            binding->second.consumed = true;
         if (response.compare(0, 10, "{\"ok\":true") == 0) {
             ++semantic_mutation_generation;
+            if (deferred_action.id != previous_action_id && deferred_action.binding_pending) {
+                // Queue bookkeeping belongs to this accepted action. Bind its
+                // post-queue state and terms before Windows dispatches it.
+                deferred_action.binding.revision = semantic_revision();
+                deferred_action.catalog_terms = normalized_choice_terms(
+                    semantic_choices_response(deferred_action.catalog_request));
+            }
         }
         return response;
     }
@@ -20520,6 +20777,9 @@ void agent_observe_base_founded(int base_id) {
 void agent_observe_base_destroyed(int base_id) {
     if (!lock_initialized || !game_active() || base_id < 0
     || base_id >= *BaseCount) return;
+    // Mirror base_kill's memmove before the fair-play event filter.
+    ensure_semantic_base_handles();
+    semantic_base_handles.erase(semantic_base_handles.begin() + base_id);
     const int perspective = *CurrentPlayerFaction;
     const BASE& base = Bases[base_id];
     MAP* square = mapsq(base.x, base.y);
@@ -21168,6 +21428,7 @@ bool agent_bridge_handle_message(HWND hwnd, UINT msg) {
             }
             return true;
         }
+        if (!validate_deferred_choice_binding()) return true;
         if (deferred_destroy_unit_id >= 0) {
             int veh_id = deferred_destroy_unit_id;
             int former_id = deferred_destroy_former_id;
@@ -21607,6 +21868,7 @@ bool agent_bridge_handle_message(HWND hwnd, UINT msg) {
             && (!supply_pod_action || multiplayer_supply_pod_target(
                 faction_id, veh_id, target_x, target_y))) {
                 attempted = true;
+                if (deferred_action.command == "disembark_unit") veh_wake(veh_id);
                 original_unit_handle = semantic_vehicle_handle(veh_id);
                 supply_pod_present_before = supply_pod_action
                     && goody_at(target_x, target_y);

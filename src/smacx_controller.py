@@ -68,7 +68,10 @@ _observation_collectors_lock = threading.Lock()
 
 
 class BridgeUnavailable(ConnectionError):
-    pass
+    def __init__(self, message: str, *, request_may_have_executed: bool = True):
+        super().__init__(message)
+        # Adapters without phase metadata are conservatively uncertain.
+        self.request_may_have_executed = request_may_have_executed
 
 
 def _store() -> SmacxStore:
@@ -160,16 +163,20 @@ def _token() -> str:
 def bridge_request_to(host: str, port: int, token: str, operation: str,
                       timeout: float = 8.0, **arguments: Any) -> dict[str, Any]:
     if not isinstance(host, str) or not host or len(host) > 255 or "\x00" in host:
-        raise BridgeUnavailable("Invalid explicit bridge host.")
+        raise BridgeUnavailable("Invalid explicit bridge host.", request_may_have_executed=False)
     if not 1 <= int(port) <= 65535:
-        raise BridgeUnavailable("Invalid explicit bridge port.")
+        raise BridgeUnavailable("Invalid explicit bridge port.", request_may_have_executed=False)
     if not isinstance(token, str) or not token or len(token) > 4096 or "\x00" in token:
-        raise BridgeUnavailable("Invalid explicit bridge token.")
+        raise BridgeUnavailable("Invalid explicit bridge token.", request_may_have_executed=False)
     request = {"op": operation, "token": token, **arguments}
+    request_may_have_executed = False
     try:
         with socket.create_connection((host, int(port)), timeout=timeout) as connection:
             connection.settimeout(timeout)
-            connection.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+            payload = json.dumps(request, separators=(",", ":")).encode() + b"\n"
+            # sendall can fail after the server received a complete command.
+            request_may_have_executed = True
+            connection.sendall(payload)
             chunks: list[bytes] = []
             size = 0
             while True:
@@ -184,14 +191,25 @@ def bridge_request_to(host: str, port: int, token: str, operation: str,
                 size += len(chunk)
                 if size > 4_000_000:
                     raise BridgeUnavailable("The game bridge response exceeded the safety limit.")
-        return json.loads(b"".join(chunks))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise BridgeUnavailable(f"SMACX bridge is unavailable at {host}:{port}: {exc}") from exc
+        response = json.loads(b"".join(chunks))
+        if not isinstance(response, dict) or not isinstance(response.get("ok"), bool):
+            raise BridgeUnavailable("The game bridge returned an invalid outcome envelope.")
+        return response
+    except BridgeUnavailable:
+        raise
+    except (OSError, json.JSONDecodeError, UnicodeError) as exc:
+        raise BridgeUnavailable(f"SMACX bridge is unavailable at {host}:{port}: {exc}",
+                                request_may_have_executed=request_may_have_executed) from exc
 
 
 def bridge_request(operation: str, timeout: float = 8.0, **arguments: Any) -> dict[str, Any]:
+    try:
+        token = _token()
+    except OSError as exc:
+        raise BridgeUnavailable("The bridge authentication token is unavailable.",
+                                request_may_have_executed=False) from exc
     return bridge_request_to(
-        BRIDGE_HOST, BRIDGE_PORT, _token(), operation, timeout=timeout, **arguments,
+        BRIDGE_HOST, BRIDGE_PORT, token, operation, timeout=timeout, **arguments,
     )
 
 

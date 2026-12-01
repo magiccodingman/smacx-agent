@@ -2,7 +2,7 @@ name: Reliability audit validation
 
 on:
   push:
-    branches: [main, fix/audit-reliability-2026-11-30]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:

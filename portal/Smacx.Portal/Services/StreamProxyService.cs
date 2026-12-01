@@ -70,7 +70,7 @@ public sealed class StreamProxyService(
             && seat.JoinMode == "browser"
             && hasControllerLease;
         using var presenceLease = interactive ? presence.Enter(instanceId) : null;
-        var accountRevoked = userId is null ? CancellationToken.None : accountConnections.Token(userId);
+        var accountRevoked = accountConnections.Token(context.User);
         using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
             context.RequestAborted, controllerRevoked, accountRevoked);
         context.RequestAborted = linkedCancellation.Token;

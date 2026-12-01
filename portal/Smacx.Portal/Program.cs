@@ -129,6 +129,10 @@ builder.Services.AddScoped<PortalApiClient>();
 
 builder.Services.AddCascadingAuthenticationState();
 builder.Services.AddScoped<AuthenticationStateProvider, IdentityRevalidatingAuthenticationStateProvider>();
+// Authorization changes revoke existing cookies on the next request, including
+// requests made immediately after a role change or password recovery.
+builder.Services.Configure<SecurityStampValidatorOptions>(options =>
+    options.ValidationInterval = TimeSpan.Zero);
 
 builder.Services.AddAuthentication(options =>
     {
@@ -157,9 +161,18 @@ builder.Services.AddAuthentication(options =>
             cookie.Events.OnRedirectToAccessDenied = context => ApiStatus(context, StatusCodes.Status403Forbidden);
             cookie.Events.OnValidatePrincipal = async context =>
             {
+                // Preserve Identity's stamp validation and principal refresh.
+                // The installation/network checks below are additional policy.
+                await SecurityStampValidator.ValidatePrincipalAsync(context);
+                if (context.Principal?.Identity?.IsAuthenticated != true) return;
                 var userId = context.Principal?.FindFirst(
                     System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
-                if (userId is null) return;
+                if (userId is null)
+                {
+                    context.RejectPrincipal();
+                    await context.HttpContext.SignOutAsync(IdentityConstants.ApplicationScheme);
+                    return;
+                }
                 var database = context.HttpContext.RequestServices
                     .GetRequiredService<ApplicationDbContext>();
                 var user = await database.Users.AsNoTracking().SingleOrDefaultAsync(
@@ -167,7 +180,7 @@ builder.Services.AddAuthentication(options =>
                 var access = context.HttpContext.RequestServices
                     .GetRequiredService<PortalAccessPolicy>();
                 var remote = access.Zone(context.HttpContext) == PortalRequestZone.Remote;
-                if (user is null || !user.IsActive ||
+                if (user is null || !user.IsActive || user.MustResetPassword ||
                     remote && user.IsPrimaryAdministrator &&
                         !access.PrimaryAdministratorRemoteLoginAllowed ||
                     remote && !user.IsPrimaryAdministrator &&

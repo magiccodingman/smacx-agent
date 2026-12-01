@@ -268,6 +268,58 @@ finally:
 print(json.dumps({"ok":True,"sha256":digest.hexdigest(),"bytes":size},separators=(",",":")))'''
 
 
+SAVE_MATERIALIZE_SCRIPT = r'''import hashlib,json,os,pathlib,re,subprocess,tempfile
+slot=os.environ["SMACX_SAVE_SLOT"]
+match=os.environ["SMACX_MATCH_ID"]
+if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}",slot) or not re.fullmatch(r"[A-Za-z0-9_-]{8,96}",match):
+    raise RuntimeError("invalid_checkpoint_materialization_identity")
+source_root=pathlib.Path(os.environ.get("SMACX_SOURCE_ROOT","/source"))/"game"/"saves"
+target_root=pathlib.Path(os.environ.get("SMACX_TARGET_ROOT","/target"))/"game"/"saves"
+candidates=[p for p in source_root.rglob("*") if p.is_file() and p.name.casefold() in (slot.casefold()+".sav",slot.casefold()+".sav.zst")]
+if not candidates: raise RuntimeError("checkpoint_save_file_missing")
+source=max(candidates,key=lambda p:p.stat().st_mtime_ns)
+if source_root.resolve() not in source.resolve().parents: raise RuntimeError("checkpoint_save_path_outside_volume")
+target=target_root/"agent"/match/(slot+".sav")
+target.parent.mkdir(parents=True,exist_ok=True)
+if target_root.resolve() not in target.resolve().parents: raise RuntimeError("checkpoint_save_path_outside_volume")
+expected_hash=os.environ["SMACX_SAVE_SHA256"]
+expected_bytes=int(os.environ["SMACX_SAVE_BYTES"])
+temporary=None
+process=None
+try:
+    if source.suffix.casefold()==".zst":
+        process=subprocess.Popen(["zstd","-q","-d","-c","--memory=64MB",str(source)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        stream=process.stdout
+    else: stream=source.open("rb")
+    digest=hashlib.sha256();size=0
+    with stream, tempfile.NamedTemporaryFile(dir=target.parent,prefix=".checkpoint-",delete=False) as output:
+        temporary=pathlib.Path(output.name)
+        for block in iter(lambda:stream.read(1024*1024),b""):
+            size+=len(block)
+            if size>512*1024*1024: raise RuntimeError("checkpoint_save_size_limit")
+            output.write(block);digest.update(block)
+        output.flush();os.fsync(output.fileno())
+    if process is not None and process.wait()!=0: raise RuntimeError("checkpoint_save_decompression_failed")
+    if size!=expected_bytes or digest.hexdigest()!=expected_hash: raise RuntimeError("native_checkpoint_digest_mismatch")
+    # Startup hydrates .zst files over .sav files. Remove the old compressed
+    # sibling before publishing the verified replacement, never afterwards.
+    target.with_suffix(".sav.zst").unlink(missing_ok=True)
+    os.replace(temporary,target);temporary=None
+    directory=os.open(target.parent,os.O_RDONLY)
+    try: os.fsync(directory)
+    finally: os.close(directory)
+    verified=hashlib.sha256()
+    with target.open("rb") as stream:
+        for block in iter(lambda:stream.read(1024*1024),b""): verified.update(block)
+    if target.stat().st_size!=expected_bytes or verified.hexdigest()!=expected_hash: raise RuntimeError("native_checkpoint_target_digest_mismatch")
+    print(json.dumps({"ok":True,"sha256":verified.hexdigest(),"bytes":size},separators=(",",":")))
+finally:
+    if temporary is not None: temporary.unlink(missing_ok=True)
+    if process is not None and process.poll() is None:
+        process.kill();process.wait()
+'''
+
+
 def stream_bitrate_kbps(width: int, height: int) -> int:
     """A bounded H.264 target for an old, mostly-static strategy UI."""
     pixels = width * height
@@ -494,6 +546,41 @@ class WorkerManager:
             mounts=[{"Type": "volume", "Source": spec["data_volume"],
                      "Target": "/state", "ReadOnly": True}], timeout=60.0,
         )
+
+    def _materialize_checkpoint_save(
+        self, match_id: str, checkpoint: Mapping[str, Any], target_instance_id: str,
+    ) -> dict[str, Any]:
+        """Verify immutable checkpoint storage before selecting a runtime host."""
+        source_instance = checkpoint.get("host_instance_id")
+        if not isinstance(source_instance, str) or not source_instance:
+            raise WorkerManagerError("checkpoint_source_host_missing")
+        slot = str(checkpoint.get("native_save_slot") or checkpoint.get("slot") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", slot):
+            raise WorkerManagerError("invalid_recovery_checkpoint")
+        expected = (checkpoint.get("native_save_sha256"), checkpoint.get("native_save_bytes"))
+        source_digest = self._checkpoint_save_digest(source_instance, slot)
+        if (source_digest.get("sha256"), source_digest.get("bytes")) != expected:
+            raise WorkerManagerError("native_checkpoint_digest_mismatch")
+        if source_instance == target_instance_id:
+            return source_digest
+        source = self.control.get_worker_spec(source_instance)
+        target = self.control.get_worker_spec(target_instance_id)
+        for spec in (source, target):
+            volume = self.docker.inspect_volume(str(spec["data_volume"]))
+            self.docker.require_owned(volume, self.installation_id, purpose="worker-data")
+        copied = self._run_checkpoint_helper(
+            "checkpoint-save-materialize", f"{target_instance_id}-{slot}",
+            image=self.worker_image, script=SAVE_MATERIALIZE_SCRIPT,
+            environment=[f"SMACX_MATCH_ID={match_id}", f"SMACX_SAVE_SLOT={slot}",
+                         f"SMACX_SAVE_SHA256={expected[0]}", f"SMACX_SAVE_BYTES={expected[1]}"],
+            user="10001:10001", mounts=[
+                {"Type": "volume", "Source": source["data_volume"], "Target": "/source", "ReadOnly": True},
+                {"Type": "volume", "Source": target["data_volume"], "Target": "/target", "ReadOnly": False},
+            ], timeout=120.0,
+        )
+        if (copied.get("sha256"), copied.get("bytes")) != expected:
+            raise WorkerManagerError("native_checkpoint_target_digest_mismatch")
+        return copied
 
     def _snapshot_hermes_state(self, match_id: str, checkpoint_id: str) -> list[dict[str, Any]]:
         if not self.control_data_volume:
@@ -1628,6 +1715,10 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
         return [f"{key}={value}" for key, value in values.items()]
 
     def set_match_resolution(self, match_id: str, profile_id: str) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            return self._set_match_resolution_locked(match_id, profile_id)
+
+    def _set_match_resolution_locked(self, match_id: str, profile_id: str) -> dict[str, Any]:
         """Set the next worker lifetime's native framebuffer profile.
 
         Callers must checkpoint and stop the match before invoking this.  The
@@ -1662,6 +1753,12 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
     def set_match_seat_delegation(
         self, match_id: str, seat_index: int, *, delegated: bool,
     ) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            return self._set_match_seat_delegation_locked(match_id, seat_index, delegated=delegated)
+
+    def _set_match_seat_delegation_locked(
+        self, match_id: str, seat_index: int, *, delegated: bool,
+    ) -> dict[str, Any]:
         """Change who occupies a saved faction on the next safe rehost.
 
         The running process is never mutated. An active delegation omits the
@@ -1679,6 +1776,22 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
         host_index = int(match.get("metadata", {}).get("managed_host_seat_index", 0))
         if delegated and int(seat_index) == host_index:
             raise WorkerManagerError("transfer_host_before_delegating_host")
+        previous = seat.get("metadata", {}).get("delegation_status") == "active"
+        if previous != delegated:
+            pending = match.get("metadata", {}).get("pending_roster_transition")
+            if isinstance(pending, Mapping) and (pending.get("seat_index") != int(seat_index)
+                                                  or pending.get("delegated") != delegated):
+                raise WorkerManagerError("another_roster_transition_requires_recovery")
+            if not delegated:
+                checkpoint = match.get("metadata", {}).get("recovery_checkpoint")
+                candidate = dict(seat)
+                candidate["metadata"] = {**seat.get("metadata", {}), "delegation_status": "none"}
+                self._checkpoint_restore_identity_plan(checkpoint, [candidate])
+            self.control.update_match_lifecycle(match_id, "parked", metadata={
+                "pending_roster_transition": {"seat_index": int(seat_index),
+                    "instance_id": seat["instance_id"], "previous_delegated": previous,
+                    "delegated": delegated},
+            })
         updated = self.control.update_lan_seat(
             match_id, int(seat_index), metadata={
                 "delegation_status": "active" if delegated else "none",
@@ -1691,6 +1804,10 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
 
     def set_match_host(self, match_id: str, seat_index: int) -> dict[str, Any]:
         """Select the managed worker that hosts the next checkpoint rehost."""
+        with self._lifecycle_lock:
+            return self._set_match_host_locked(match_id, seat_index)
+
+    def _set_match_host_locked(self, match_id: str, seat_index: int) -> dict[str, Any]:
         match = self.control.get_match(match_id)
         if match["status"] != "parked":
             raise WorkerManagerError("host_transfer_requires_parked_match")
@@ -1698,10 +1815,24 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
         if not seat.get("instance_id") or \
                 seat.get("metadata", {}).get("delegation_status") == "active":
             raise WorkerManagerError("new_host_requires_active_managed_seat")
+        checkpoint = match.get("metadata", {}).get("recovery_checkpoint")
+        if not isinstance(checkpoint, Mapping) or checkpoint.get("verified") is not True:
+            raise WorkerManagerError("verified_recovery_checkpoint_required")
+        # The storage source belongs to the checkpoint, not the proposed host.
+        # Publish no roster change until verified bytes are available on target.
+        self._materialize_checkpoint_save(match_id, checkpoint, str(seat["instance_id"]))
+        previous_index = int(match.get("metadata", {}).get("managed_host_seat_index", 0))
+        pending = match.get("metadata", {}).get("pending_host_transition")
+        if previous_index != int(seat_index) and isinstance(pending, Mapping):
+            raise WorkerManagerError("another_host_transition_requires_recovery")
+        pending_metadata = {} if previous_index == int(seat_index) else {
+            "pending_host_transition": {"previous_seat_index": previous_index,
+                "previous_instance_id": match.get("host_instance_id"), "seat_index": int(seat_index)},
+        }
         updated = self.control.update_match_lifecycle(
             match_id, "parked", host_instance_id=str(seat["instance_id"]),
             metadata={"managed_host_seat_index": int(seat_index),
-                      "host_transferred_unix": time.time()},
+                      "host_transferred_unix": time.time(), **pending_metadata},
         )
         for candidate in self.control.list_seats(match_id):
             self.control.update_lan_seat(
@@ -1712,6 +1843,59 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
             )
         return {"ok": True, "match": updated, "seat_index": int(seat_index),
                 "instance_id": seat["instance_id"]}
+
+    def _rollback_pending_restore_transition(self, match_id: str) -> None:
+        """A failed rehost keeps the last successful roster available to recover."""
+        match = self.control.get_match(match_id)
+        metadata = match.get("metadata", {})
+        roster = metadata.get("pending_roster_transition")
+        host = metadata.get("pending_host_transition")
+        if isinstance(roster, Mapping):
+            delegated = roster.get("previous_delegated") is True
+            self.control.update_lan_seat(match_id, int(roster["seat_index"]), metadata={
+                "delegation_status": "active" if delegated else "none",
+                "temporary_controller_kind": "native_ai" if delegated else "none",
+            })
+        update = {"pending_roster_transition": None, "pending_host_transition": None}
+        values: dict[str, Any] = {}
+        if isinstance(host, Mapping):
+            previous = int(host["previous_seat_index"])
+            update["managed_host_seat_index"] = previous
+            values["host_instance_id"] = host.get("previous_instance_id")
+            for seat in self.control.list_seats(match_id):
+                self.control.update_lan_seat(match_id, int(seat["seat_index"]), metadata={
+                    "role": "host" if int(seat["seat_index"]) == previous else "client",
+                })
+        if isinstance(roster, Mapping) or isinstance(host, Mapping):
+            self.control.update_match_lifecycle(match_id, match["status"], metadata=update, **values)
+
+    @staticmethod
+    def _checkpoint_restore_identity_plan(
+        checkpoint: Mapping[str, Any] | None, seats: list[dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        if not isinstance(checkpoint, Mapping) or checkpoint.get("verified") is not True:
+            raise WorkerManagerError("verified_recovery_checkpoint_required")
+        capsules = checkpoint.get("native_semantic_identity")
+        if not isinstance(capsules, Mapping):
+            raise WorkerManagerError("checkpoint_semantic_identity_missing")
+        captured = {row.get("instance_id"): row for row in checkpoint.get("native_restore_roster", [])
+                    if isinstance(row, Mapping)}
+        returning: dict[str, dict[str, Any]] = {}
+        for seat in seats:
+            instance = seat.get("instance_id")
+            if not instance or seat.get("metadata", {}).get("delegation_status") == "active":
+                continue
+            if isinstance(capsules.get(instance), Mapping):
+                continue
+            old = captured.get(instance)
+            if (seat.get("controller_kind") != "human" or not isinstance(old, Mapping)
+                    or old.get("controller_kind") != "human" or old.get("delegated") is not True
+                    or old.get("seat_index") != seat.get("seat_index")
+                    or type(old.get("faction_id")) is not int or not 1 <= old["faction_id"] <= 7
+                    or old["faction_id"] != seat.get("faction_id")):
+                raise WorkerManagerError(f"checkpoint_semantic_identity_missing_for_instance:{instance}")
+            returning[str(instance)] = dict(old)
+        return returning
 
     def start_worker(self, instance_id: str, *, timeout: float = 240.0,
                      _defer_ready: bool = False) -> dict[str, Any]:
@@ -3549,7 +3733,8 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
         if match["status"] not in {"parked", "completed"}:
             raise WorkerManagerError("match_completion_requires_parked_match")
         completed = match if already_completed else self.control.update_match_lifecycle(
-            match_id, "completed", metadata={"ended_by_managed_vote": True},
+            match_id, "completed", metadata={"ended_by_managed_vote": True,
+                                              "maintenance_operation_in_progress": None},
         )
         released = []
         release_errors = []
@@ -3627,16 +3812,29 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
         }
 
     def checkpoint_match(self, match_id: str, *,
-                         slot: str = "control_recovery") -> dict[str, Any]:
+                         slot: str = "control_recovery",
+                         operation_id: str | None = None) -> dict[str, Any]:
         with self._lifecycle_lock:
-            return self._checkpoint_match_locked(match_id, slot=slot)
+            return self._checkpoint_match_locked(match_id, slot=slot, operation_id=operation_id)
 
     def _checkpoint_match_locked(self, match_id: str, *,
-                                 slot: str = "control_recovery") -> dict[str, Any]:
+                                 slot: str = "control_recovery",
+                                 operation_id: str | None = None) -> dict[str, Any]:
         """Capture one native and AI-memory-consistent recovery boundary."""
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", slot):
             raise InvalidRecord("invalid_save_slot")
         match = self.control.get_match(match_id)
+        if operation_id is not None:
+            if not isinstance(operation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,96}", operation_id):
+                raise InvalidRecord("invalid_maintenance_operation_id")
+            previous = next((item for item in retained_checkpoints(match.get("metadata", {}))
+                             if item.get("maintenance_operation_id") == operation_id), None)
+            if previous is not None:
+                if previous.get("slot") != slot:
+                    raise WorkerManagerError("maintenance_checkpoint_slot_conflict")
+                match = self.control.update_match_lifecycle(
+                    match_id, match["status"], metadata={"maintenance_operation_in_progress": operation_id})
+                return {"ok": True, "match": match, "checkpoint": previous, "already_captured": True}
         if match["status"] != "running":
             raise WorkerManagerError("checkpoint_requires_running_match")
         retained = retained_checkpoints(match.get("metadata", {}))
@@ -3782,10 +3980,14 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
             )
             if not choice:
                 raise WorkerManagerError("native_checkpoint_not_currently_legal")
+            choice_binding_id = choices.get("choice_binding_id")
+            if not isinstance(choice_binding_id, str) or not choice_binding_id:
+                raise WorkerManagerError("native_checkpoint_choice_binding_missing")
             saved = self._native_request(
                 host_instance_id, "semantic_command", command="save_game", slot=native_slot,
                 match_id=choices.get("match_id"), session_id=choices.get("session_id"),
-                expected_revision=choices.get("revision"), timeout=30.0,
+                expected_revision=choices.get("revision"), choice_binding_id=choice_binding_id,
+                timeout=30.0,
             )
             if not saved.get("ok"):
                 if saved.get("error", {}).get("code") in {"stale_state", "stale_revision"}:
@@ -3816,6 +4018,12 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
                 # Strictly platform-private derived metadata. This capsule is
                 # never journaled, projected, or supplied to a provider.
                 "native_semantic_identity": native_identity_by_instance,
+                "native_restore_roster": [{
+                    "instance_id": seat["instance_id"], "seat_index": seat.get("seat_index"),
+                    "faction_id": seat.get("faction_id"), "controller_kind": seat.get("controller_kind"),
+                    "delegated": seat.get("metadata", {}).get("delegation_status") == "active",
+                } for seat in seats if seat.get("instance_id")],
+                "maintenance_operation_id": operation_id,
             }
             journal_checkpoints: list[dict[str, Any]] = []
             world_snapshots: list[dict[str, Any]] = []
@@ -3900,7 +4108,8 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
                 match_id, "running", metadata={"recovery_checkpoint": checkpoint,
                     "recovery_checkpoint_history": [x for x in retained_checkpoints(
                         {"recovery_checkpoint": checkpoint, "recovery_checkpoint_history": retained})
-                        if x.get("checkpoint_id") != checkpoint_id]},
+                        if x.get("checkpoint_id") != checkpoint_id],
+                    **({"maintenance_operation_in_progress": operation_id} if operation_id else {})},
             )
             return {"ok": True, "match": updated, "checkpoint": checkpoint}
         finally:
@@ -4200,7 +4409,8 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
         return refreshed
 
     def recover_match(self, match_id: str, *, refresh_runtime: bool = False,
-                      operator_pause_incident_id: str | None = None) -> dict[str, Any]:
+                      operator_pause_incident_id: str | None = None,
+                      operation_id: str | None = None) -> dict[str, Any]:
         with self._lifecycle_lock:
             # Check after acquiring the lock: a queued automatic recovery may
             # have observed a failed worker before an operator froze it.
@@ -4212,14 +4422,24 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
                 raise WorkerManagerError("operator_pause_blocks_automatic_recovery")
             if operator_pause_incident_id and not pauses:
                 raise WorkerManagerError("active_operator_pause_incident_required")
-            candidates = retained_checkpoints(self.control.get_match(match_id).get("metadata", {}))
+            match = self.control.get_match(match_id)
+            if operation_id is not None:
+                if not isinstance(operation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,96}", operation_id):
+                    raise InvalidRecord("invalid_maintenance_operation_id")
+                if (match.get("status") == "running"
+                        and match.get("metadata", {}).get("last_recovery_operation_id") == operation_id):
+                    return {"ok": True, "match": match, "already_recovered": True}
+            candidates = retained_checkpoints(match.get("metadata", {}))
+            if operation_id is not None:
+                candidates = [item for item in candidates if item.get("maintenance_operation_id") == operation_id]
             if not candidates:
                 raise WorkerManagerError("verified_recovery_checkpoint_required")
             failures = []
             for checkpoint in candidates:
                 try:
+                    extra = {"operation_id": operation_id} if operation_id is not None else {}
                     result = self._recover_match_locked(match_id, refresh_runtime=refresh_runtime,
-                                                        _checkpoint=checkpoint)
+                                                        _checkpoint=checkpoint, **extra)
                 except Exception as exc:
                     self.control.update_match_lifecycle(match_id, "error", metadata={"recovery_required": True})
                     # Freeze partial native restores before any fallback. Never
@@ -4233,6 +4453,7 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
                         "native_checkpoint_digest_mismatch", "checkpoint_save_file_missing",
                         "checkpoint-save-digest_failed:", "hermes_checkpoint_integrity_failure"))
                     if not retryable:
+                        self._rollback_pending_restore_transition(match_id)
                         raise
                     continue
                 checkpoint = dict(checkpoint)
@@ -4244,10 +4465,12 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
                     "recovery_checkpoint_history": [x for x in candidates if x.get("checkpoint_id") != checkpoint.get("checkpoint_id")],
                     "recovery_attempts": failures})
                 return result
+            self._rollback_pending_restore_transition(match_id)
             raise WorkerManagerError("all_retained_checkpoints_failed:" + json.dumps(failures, separators=(",", ":")))
 
     def _recover_match_locked(self, match_id: str, *, refresh_runtime: bool = False,
-                              _checkpoint: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                              _checkpoint: Mapping[str, Any] | None = None,
+                              operation_id: str | None = None) -> dict[str, Any]:
         """Resume a managed match only from its last bridge-verified checkpoint."""
         match = self.control.get_match(match_id)
         checkpoint = _checkpoint if _checkpoint is not None else match.get("metadata", {}).get("recovery_checkpoint")
@@ -4265,12 +4488,13 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
         )
         if not seats or host_seat is None or not host_seat.get("instance_id"):
             raise WorkerManagerError("external_human_host_recovery_required")
+        returning_humans = self._checkpoint_restore_identity_plan(checkpoint, seats)
         self._stop_match_harnesses_for_restore(match_id)
         self.park_match(match_id)
         # Verify the actual file before forking journals or restoring Hermes.
         # A well-formed recorded digest alone cannot bind AI memory to bytes
         # that may have been replaced since the checkpoint was published.
-        save_digest = self._checkpoint_save_digest(str(host_seat["instance_id"]), slot)
+        save_digest = self._materialize_checkpoint_save(match_id, checkpoint, str(host_seat["instance_id"]))
         if save_digest.get("sha256") != checkpoint.get("native_save_sha256") \
                 or save_digest.get("bytes") != checkpoint.get("native_save_bytes"):
             raise WorkerManagerError("native_checkpoint_digest_mismatch")
@@ -4338,6 +4562,27 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
             if seat.get("metadata", {}).get("delegation_status") == "active":
                 continue
             capsule = identity_capsules.get(instance_id)
+            if instance_id in returning_humans:
+                # A delegated human had no native peer at capture. Its new
+                # lifetime has no AI handle history to preserve. Admit only the
+                # saved faction and exact shared native state, then retain the
+                # fresh native handles. Never apply this path to an AI seat.
+                actual = self._native_request(instance_id, "semantic_identity_state", timeout=20.0, action="export")
+                expected_faction = returning_humans[instance_id]["faction_id"]
+                source_capsule = identity_capsules.get(checkpoint.get("host_instance_id"))
+                try:
+                    if (actual.get("ok") is not True
+                            or actual.get("schema") != "smacx.private-vehicle-identity.v1"
+                            or actual.get("faction_id") != expected_faction
+                            or not isinstance(source_capsule, Mapping)):
+                        raise ValueError("returning_human_faction_or_identity_missing")
+                    validate_peer_capsules({"checkpoint": source_capsule, "returning_human": actual})
+                except ValueError as exc:
+                    raise WorkerManagerError(f"checkpoint_returning_human_identity_invalid:{instance_id}:{exc}") from exc
+                restored_identity.append({"instance_id": instance_id,
+                    "handle_count": len(actual.get("semantic_vehicle_handles", [])),
+                    "initialized_from_restored_native_state": True})
+                continue
             if not isinstance(capsule, Mapping):
                 raise WorkerManagerError(
                     f"checkpoint_semantic_identity_missing_for_instance:{instance_id}"
@@ -4386,6 +4631,11 @@ printf '{"ok":true,"fingerprint":"%s"}\n' "$fingerprint"
         result["match"] = self.control.update_match_lifecycle(
             match_id, "running", metadata={"recovery_required": False,
                                            "incident_quarantine": {},
+                                           "pending_roster_transition": None,
+                                           "pending_host_transition": None,
+                                           "last_recovery_operation_id": operation_id,
+                                           "last_recovery_checkpoint_id": checkpoint.get("checkpoint_id"),
+                                           "maintenance_operation_in_progress": None,
                                            "last_recovered_unix": time.time(),
                                            "last_recovered_slot": logical_slot},
         )

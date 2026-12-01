@@ -31,8 +31,9 @@ def native(_instance, operation, **kw):
                 'native_validation_fields':[2,1,0], 'native_validation_hash':identity_hash([2,1,0]),
                 'semantic_vehicle_handles':[]}
     if operation == 'semantic_choices':
-        return {'choices':[{'command':'save_game'}],'revision':'stable'}
+        return {'choices':[{'command':'save_game'}],'revision':'stable','choice_binding_id':'fixture-save-binding'}
     assert operation == 'semantic_command' and kw['command'] == 'save_game'
+    assert kw['choice_binding_id'] == 'fixture-save-binding'
     saves[kw['slot']] = b'candidate-turn-2'
     return {'ok':True,'turn':2,'year':2102,'relative_path':kw['slot']+'.sav'}
 

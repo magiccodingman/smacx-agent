@@ -24,7 +24,8 @@ public sealed partial class AuthController(
     PortalAccessPolicy accessPolicy,
     PortalSecurityTicketService securityTickets,
     IAntiforgery antiforgery,
-    IOptions<IdentityOptions> identityOptions) : ControllerBase
+    IOptions<IdentityOptions> identityOptions,
+    AccountConnectionRegistry connections) : ControllerBase
 {
     private static readonly SemaphoreSlim BootstrapGate = new(1, 1);
     private static readonly SemaphoreSlim RegistrationGate = new(1, 1);
@@ -393,6 +394,7 @@ public sealed partial class AuthController(
         user.MustResetPassword = false;
         user.UpdatedAt = DateTimeOffset.UtcNow;
         await database.SaveChangesAsync(HttpContext.RequestAborted);
+        connections.Revoke(user.Id, await userManager.GetSecurityStampAsync(user));
         var verificationRequired = await accessPolicy.InstallationVerificationRequiredAsync(
             HttpContext, HttpContext.RequestAborted);
         if (verificationRequired && !user.IsPrimaryAdministrator &&
@@ -465,6 +467,7 @@ public sealed partial class AuthController(
             return BadRequest(ApiResponse<PortalSession>.Failure(
                 "password_change_failed", FormatIdentityErrors(result)));
         }
+        connections.Revoke(user.Id, await userManager.GetSecurityStampAsync(user));
         await signInManager.RefreshSignInAsync(user);
         return ApiResponse<PortalSession>.Success(new(true, await ToPortalUserAsync(user)));
     }

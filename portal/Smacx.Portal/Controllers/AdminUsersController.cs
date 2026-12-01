@@ -59,6 +59,7 @@ public sealed class AdminUsersController(
         }
         if (request.IsAdministrator != isAdministrator)
         {
+            await using var transaction = await database.Database.BeginTransactionAsync(HttpContext.RequestAborted);
             var result = request.IsAdministrator
                 ? await userManager.AddToRoleAsync(user, PortalRoles.Administrator)
                 : await userManager.RemoveFromRoleAsync(user, PortalRoles.Administrator);
@@ -67,6 +68,12 @@ public sealed class AdminUsersController(
                 return BadRequest(ApiResponse<AdminUserSummary>.Failure(
                     "role_update_failed", string.Join(" ", result.Errors.Select(error => error.Description))));
             }
+            var stamp = await userManager.UpdateSecurityStampAsync(user);
+            if (!stamp.Succeeded)
+                return BadRequest(ApiResponse<AdminUserSummary>.Failure(
+                    "session_revocation_failed", string.Join(" ", stamp.Errors.Select(error => error.Description))));
+            await transaction.CommitAsync(CancellationToken.None);
+            connections.Revoke(user.Id, await userManager.GetSecurityStampAsync(user));
         }
         return ApiResponse<AdminUserSummary>.Success(new(
             user.Id, user.UserName ?? string.Empty, user.DisplayName, user.GameHandle,
@@ -87,6 +94,7 @@ public sealed class AdminUsersController(
             return Conflict(ApiResponse<AdminUserSummary>.Failure(
                 "primary_administrator_protected",
                 "The primary administrator cannot be deactivated."));
+        await using var transaction = await database.Database.BeginTransactionAsync(HttpContext.RequestAborted);
         user.IsActive = request.IsActive;
         user.UpdatedAt = DateTimeOffset.UtcNow;
         var result = await userManager.UpdateAsync(user);
@@ -94,8 +102,12 @@ public sealed class AdminUsersController(
             return BadRequest(ApiResponse<AdminUserSummary>.Failure(
                 "account_state_update_failed",
                 string.Join(" ", result.Errors.Select(error => error.Description))));
-        await userManager.UpdateSecurityStampAsync(user);
-        if (!request.IsActive) connections.Revoke(user.Id);
+        var stamp = await userManager.UpdateSecurityStampAsync(user);
+        if (!stamp.Succeeded)
+            return BadRequest(ApiResponse<AdminUserSummary>.Failure(
+                "session_revocation_failed", string.Join(" ", stamp.Errors.Select(error => error.Description))));
+        await transaction.CommitAsync(CancellationToken.None);
+        connections.Revoke(user.Id, await userManager.GetSecurityStampAsync(user));
         return ApiResponse<AdminUserSummary>.Success(await SummaryAsync(user));
     }
 
@@ -122,6 +134,7 @@ public sealed class AdminUsersController(
         {
             return NotFound(ApiResponse<PasswordResetTicket>.Failure("user_not_found", "The user was not found."));
         }
+        await using var transaction = await database.Database.BeginTransactionAsync(HttpContext.RequestAborted);
         var now = DateTimeOffset.UtcNow;
         var active = await database.PasswordResetGrants
             .Where(grant => grant.UserId == userId && grant.UsedAt == null)
@@ -141,7 +154,12 @@ public sealed class AdminUsersController(
         user.MustResetPassword = true;
         user.UpdatedAt = now;
         await database.SaveChangesAsync(HttpContext.RequestAborted);
-        await userManager.UpdateSecurityStampAsync(user);
+        var stamp = await userManager.UpdateSecurityStampAsync(user);
+        if (!stamp.Succeeded)
+            return BadRequest(ApiResponse<PasswordResetTicket>.Failure(
+                "session_revocation_failed", string.Join(" ", stamp.Errors.Select(error => error.Description))));
+        await transaction.CommitAsync(CancellationToken.None);
+        connections.Revoke(user.Id, await userManager.GetSecurityStampAsync(user));
         return ApiResponse<PasswordResetTicket>.Success(new(user.UserName!, token, expires));
     }
 

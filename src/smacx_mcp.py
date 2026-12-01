@@ -60,6 +60,7 @@ from smacx_runtime_context import RuntimeContextAssembler
 from smacx_turn_wait import snapshot_foreign_turn_wait
 from smacx_diagnostics import record as diagnostic_record, trace_managed_tool, INVOCATION
 from smacx_world_types import content_hash
+from smacx_native_outcome import NativeOutcomeFence
 from smacx_specialists import (
     SpecialistError, SpecialistService,
 )
@@ -93,6 +94,9 @@ GAP_LOG = Path(os.environ.get(
     "SMACX_CAPABILITY_GAP_LOG",
     Path(__file__).resolve().parents[1] / "runtime" / "capability-gaps.jsonl",
 ))
+NATIVE_OUTCOME_FENCE = NativeOutcomeFence(Path(os.environ.get(
+    "SMACX_NATIVE_OUTCOME_FENCE_DIR", str(GAP_LOG.parent / "native-outcome-fences"),
+)))
 MANAGED_ATTACHED = os.environ.get("SMACX_MANAGED_ATTACHED", "0") == "1"
 CAPABILITY_GAPS: dict[tuple[str, str], dict] = {}
 CAPABILITY_GAP_LOCK = threading.Lock()
@@ -226,6 +230,10 @@ def _runtime_services() -> tuple[RuntimeContextAssembler, object]:
 def _sovereign_gameplay_gate(operation: str) -> dict | None:
     if not MANAGED_ATTACHED:
         return None
+    match_id, session_id, _, _ = _managed_scope_identity()
+    unknown = _native_outcome_block({"match_id": match_id, "session_id": session_id})
+    if unknown:
+        return unknown
     try:
         _, attention = _runtime_services()
         active = attention.sovereign_state()
@@ -719,11 +727,6 @@ def _attach_turn_handoff(response: dict, choice: dict, decision: dict,
     _remember_episode_boundary(response, active)
     _semantic_turn_handoff_gc(identity, current_turn or before_turn + 1)
 
-STALE_REBASE_UNIT_COMMANDS = {
-    "auto_explore_unit", "hold_unit", "sentry_unit", "skip_unit",
-}
-
-
 def _revision_conflict_report(*values: str) -> bool:
     text = " ".join(values).lower()
     return any(marker in text for marker in (
@@ -732,24 +735,6 @@ def _revision_conflict_report(*values: str) -> bool:
     ))
 
 
-def _fresh_unit_choice_for_stale_command(
-    command: str, unit_id: int, target_tile_id: int, target_unit_id: int,
-) -> dict | None:
-    if command not in STALE_REBASE_UNIT_COMMANDS or unit_id < 0:
-        return None
-    refreshed = _call(
-        "semantic_choices", kind="unit_actions", unit_id=unit_id,
-        target_tile_id=target_tile_id, target_unit_id=target_unit_id,
-    )
-    if not refreshed.get("ok"):
-        return None
-    for choice in refreshed.get("choices", []):
-        if not isinstance(choice, dict) or choice.get("command") != command:
-            continue
-        if int(choice.get("unit_id", unit_id)) != unit_id:
-            continue
-        return refreshed
-    return None
 SESSION_LOCAL_KNOWLEDGE_REFERENCE = re.compile(
     r"(?:\b(?:unit|vehicle|base|prototype)[ _-]?ids?\b"
     r"|\(\s*id\s*[:=#-]?\s*\d+\s*\)"
@@ -796,9 +781,38 @@ def _capability_gap_blocked(operation: str) -> dict | None:
     }
 
 
+def _native_outcome_block(identity: Mapping[str, Any]) -> dict | None:
+    try:
+        pending = NATIVE_OUTCOME_FENCE.pending(identity)
+    except OSError:
+        pending = {"invocation_id": "unreadable-fence"}
+    if pending is None:
+        return None
+    return {"ok": False, "error": {"code": "native_outcome_unknown",
+            "message": "A previous native dispatch has no definitive receipt. Reconcile that invocation before another mutation."},
+            "native_action_executed": None, "execution_status": "outcome_unknown",
+            "pending_invocation_id": pending.get("invocation_id"),
+            "gameplay_mutations_blocked": True,
+            "required_next": {"stop_after": True,
+                              "reason": "Operator reconciliation or a recovered native session is required; do not replay this choice."}}
+
+
 def _call(operation: str, **arguments: object) -> dict:
     invocation = INVOCATION.get()
     started = time.monotonic_ns()
+    fence = None
+    if operation == "semantic_command":
+        blocked = _native_outcome_block(arguments)
+        if blocked:
+            return blocked
+        try:
+            fence = NATIVE_OUTCOME_FENCE.begin(arguments, str(arguments.get("command") or ""))
+        except FileExistsError:
+            return _native_outcome_block(arguments) or {"ok": False, "error": {"code": "native_dispatch_busy"}}
+        except OSError:
+            return {"ok": False, "error": {"code": "native_outcome_fence_unavailable",
+                    "message": "The dispatch recovery record could not be persisted. No native command was sent."},
+                    "native_action_executed": False, "execution_status": "not_dispatched"}
     try:
         result = bridge_request(operation, **arguments)
     except BridgeUnavailable as exc:
@@ -806,7 +820,32 @@ def _call(operation: str, **arguments: object) -> dict:
             "Ask the operator to start or recover this match's managed game worker."
             if MANAGED_ATTACHED else "Call smac_launch."
         )
-        result = {"ok": False, "error": "game_not_connected", "message": str(exc), "next": next_step}
+        uncertain = fence is not None and exc.request_may_have_executed
+        result = {"ok": False, "error": {
+            "code": "native_outcome_unknown" if uncertain else "game_not_connected",
+            "message": str(exc)}, "next": next_step,
+            "native_action_executed": None if uncertain else False,
+            "execution_status": "outcome_unknown" if uncertain else "not_dispatched"}
+        if uncertain:
+            result.update(_native_outcome_block(arguments) or {})
+    if fence is not None and result.get("execution_status") != "outcome_unknown":
+        try:
+            NATIVE_OUTCOME_FENCE.resolve(arguments, fence["invocation_id"])
+        except OSError:
+            try:
+                if NATIVE_OUTCOME_FENCE.pending(arguments) is None:
+                    NATIVE_OUTCOME_FENCE.begin(arguments, str(arguments.get("command") or ""))
+            except OSError:
+                pass
+            with ACTION_PROGRESS_LOCK:
+                RUNTIME_CIRCUITS[(str(arguments.get("match_id") or ""),
+                                  str(arguments.get("session_id") or ""))] = {
+                    "code": "native_outcome_fence_unresolved",
+                    "message": "The dispatch recovery record needs reconciliation."}
+            result = {**result, "ok": False, "error": {"code": "native_outcome_fence_unresolved"},
+                      "native_receipt": result, "native_action_executed": None,
+                      "execution_status": "outcome_unknown", "gameplay_mutations_blocked": True,
+                      "required_next": {"stop_after": True, "reason": "Reconcile the dispatch recovery record."}}
     if invocation:
         diagnostic_record("native_call_returned", {"operation": operation, "arguments": arguments,
             "result": result, "elapsed_ms": (time.monotonic_ns() - started) / 1e6},
@@ -919,6 +958,8 @@ def _semantic_selector_context(expected_revision: str) -> dict[str, Any]:
             "identity": {}, "action_revision": expected_revision, "by_ref": by_ref,
             "objects": objects, "reverse_units": reverse_units,
             "reverse_bases": reverse_bases, "reverse_locations": reverse_locations,
+            "native_unit_handles": {row["id"]: row.get("native_identity_handle") for row in units},
+            "native_base_handles": {row["id"]: row.get("native_identity_handle") for row in bases},
         }
     match_id, session_id, agent_id, perspective_id = _managed_scope_identity()
     try:
@@ -1021,7 +1062,42 @@ def _semantic_selector_context(expected_revision: str) -> dict[str, Any]:
         "by_ref": by_ref, "objects": objects,
         "reverse_units": reverse_units, "reverse_bases": reverse_bases,
         "reverse_locations": reverse_locations,
+        "native_unit_handles": {row["id"]: row.get("native_identity_handle") for row in native_units},
+        "native_base_handles": {row["id"]: row.get("native_identity_handle") for row in native_bases},
     }
+
+
+def _catalog_binding_error(result: Mapping[str, Any], context: Mapping[str, Any],
+                           arguments: Mapping[str, Any], turn: object) -> dict | None:
+    """Join the catalog's private native identities to the selector pages.
+
+    A matching fair-play revision cannot prove matching native rows: destruction
+    of an unseen unit can compact them without public change. Check this join
+    before displaying labels or accepting the selected actor.
+    """
+    bindings = result.get("choice_entity_bindings")
+    if not isinstance(result.get("choice_binding_id"), str) or not result["choice_binding_id"] \
+            or not isinstance(bindings, Mapping) or result.get("choice_binding_turn") != turn:
+        return {"ok": False, "error": {"code": "native_choice_binding_unavailable"},
+                "native_action_executed": False}
+    unit_keys = {"unit_id", "target_unit_id", "transport_unit_id"}
+    base_keys = {"base_id", "source_base_id", "destination_base_id", "target_base_id"}
+    rows = [arguments, *(row for row in result.get("choices", []) if isinstance(row, Mapping))]
+    for row in rows:
+        for key in unit_keys | base_keys:
+            value = row.get(key)
+            if not isinstance(value, int) or value < 0:
+                continue
+            family = "bases" if key in base_keys else "units"
+            local = context.get("native_base_handles" if key in base_keys else "native_unit_handles", {})
+            handle = local.get(value)
+            native = bindings.get(family, {})
+            if not isinstance(handle, int) or handle <= 0 or not isinstance(native, Mapping) \
+                    or native.get(str(value)) != handle:
+                return {"ok": False, "error": {"code": "choice_frame_revision_changed"},
+                        "native_action_executed": False,
+                        "required_next": {"tool": "smac_decision"}}
+    return None
 
 
 def _resolve_managed_selectors(
@@ -1698,7 +1774,11 @@ def _await_deferred_action(result: dict, timeout: float = 8.0) -> dict:
     while time.monotonic() < deadline:
         status = _call("action_status", action_id=action_id)
         if not status.get("ok"):
-            return status
+            return {**status, "error": {"code": "native_outcome_unknown",
+                    "message": "The native queue accepted this action, but its completion receipt is unavailable."},
+                    "native_action_executed": None, "execution_status": "outcome_unknown",
+                    "accepted_action_id": action_id, "native_queue_accepted": True,
+                    "required_next": {"stop_after": True, "reason": "Reconcile the accepted action; do not replay it."}}
         action = status.get("action")
         if isinstance(action, dict) and action.get("status") != "pending":
             break
@@ -2305,6 +2385,7 @@ def _attach_turn_boundary_notice(frame: dict) -> dict:
 
 def _cache_decision_choices(identity: dict, choices: object, *,
                             choice_kind: str, choice_arguments: dict,
+                            native_binding_id: str = "",
                             semantic_context: Mapping[str, Any] | None = None,
                             catalog_information: list[dict] | None = None,
                             citizen_catalog: Mapping[str, Any] | None = None,
@@ -2332,6 +2413,8 @@ def _cache_decision_choices(identity: dict, choices: object, *,
         shown = _semanticize_choice(shown_items[0], semantic_context)
         action = str(raw["command"])
         bound = dict(raw)
+        if native_binding_id:
+            bound["choice_binding_id"] = native_binding_id
         requires = bound.pop("requires", None)
         if isinstance(requires, dict):
             # Selecting this exact destructive choice is itself the deliberate
@@ -2471,6 +2554,7 @@ def _cache_decision_choices(identity: dict, choices: object, *,
             "identity": dict(identity),
             "choice_kind": choice_kind,
             "choice_arguments": dict(choice_arguments),
+            "native_binding_id": native_binding_id,
             "focus": dict(focus or {}),
             "turn": turn,
             "year": year,
@@ -3308,8 +3392,13 @@ def _decision_frame_once(
             return {"ok": False, "error": {
                 "code": "semantic_reference_projection_unavailable", "detail": str(exc),
             }}
+        binding_error = _catalog_binding_error(choices_result, semantic_context or {}, choice_arguments,
+                                               snapshot.get("turn"))
+        if binding_error:
+            return binding_error
         decision_id, public_choices = _cache_decision_choices(
             identity, choices_result.get("choices", []), choice_kind=choice_kind,
+            native_binding_id=choices_result["choice_binding_id"],
             choice_arguments=choice_arguments, semantic_context=semantic_context, focus=focus,
             turn=snapshot.get("turn"), year=snapshot.get("year"), phase=phase,
             snapshot=snapshot,
@@ -3519,8 +3608,12 @@ def _smac_choices_once(
         if not raw_choices:
             return {"ok": False, "error": {"code": "prepared_combination_unavailable",
                     "message": "The current native catalog did not validate this combination; obtain a fresh preparation."}}
+    binding_error = _catalog_binding_error(result, semantic_context or {}, choice_arguments, snapshot.get("turn"))
+    if binding_error:
+        return binding_error
     decision_id, choices = _cache_decision_choices(
         identity, raw_choices, choice_kind=kind,
+        native_binding_id=result["choice_binding_id"],
         choice_arguments=choice_arguments, semantic_context=semantic_context,
         catalog_information=_decision_information(result.get("choices", []), semantic_context),
         turn=snapshot.get("turn"), year=snapshot.get("year"),
@@ -3621,6 +3714,7 @@ def smac_command(
     match_id: str,
     session_id: str,
     expected_revision: str,
+    choice_binding_id: str = "",
     response: Literal["", "accept", "decline", "open", "later", "block", "reject", "counter", "yea", "nay", "leave", "investigate", "always", "no_action", "link_technology", "accelerate_production", "forgive", "declare_vendetta", "tolerate", "renounce_pact", "abort", "proceed", "withdraw", "mutual_withdrawal", "refuse", "cancel", "conventional", "commit", "accede", "defy", "finish", "continue"] = "",
     option: str = "",
     phase: str = "",
@@ -3725,6 +3819,7 @@ def smac_command(
         match_id=match_id,
         session_id=session_id,
         expected_revision=expected_revision,
+        choice_binding_id=choice_binding_id,
         response=response,
         option=option,
         phase=phase,
@@ -3811,38 +3906,13 @@ def smac_command(
     if reconciliation_block:
         return reconciliation_block
     result = _call("semantic_command", **command_arguments)
-    if result.get("error", {}).get("code") == "stale_state":
-        refreshed = _fresh_unit_choice_for_stale_command(
-            command, unit_id, target_tile_id, target_unit_id,
-        )
-        if refreshed is not None:
-            fresh_revision = str(refreshed.get("revision", ""))
-            if fresh_revision and fresh_revision != expected_revision:
-                command_arguments["expected_revision"] = fresh_revision
-                reconciliation_block = _turn_reconciliation_gate(command_arguments)
-                if reconciliation_block:
-                    return reconciliation_block
-                retried = _call("semantic_command", **command_arguments)
-                if retried.get("ok"):
-                    result = {
-                        **retried,
-                        "guard_revalidated": True,
-                        "previous_revision": expected_revision,
-                        "executed_revision": fresh_revision,
-                    }
-                else:
-                    result = retried
-        if result.get("error", {}).get("code") == "stale_state":
-            result = {
-                **result,
-                "transient": True,
-                "capability_gap": False,
-                "instruction": (
-                    "This is concurrency, not a missing semantic capability. "
-                    "Call smac_wait briefly, then obtain a fresh smac_decision. "
-                    "Never report stale_state or revision churn as a capability gap."
-                ),
-            }
+    # The opaque executor owns the only automatic rebase. Never retry here.
+    native_error = result.get("error")
+    native_code = native_error.get("code") if isinstance(native_error, dict) else native_error
+    if native_code in {"stale_state", "wrong_game_identity", "choice_entity_changed",
+                       "choice_turn_changed", "choice_terms_changed", "missing_choice_binding",
+                       "expired_choice_binding", "consumed_choice_binding", "missing_state_guard"}:
+        result = {**result, "native_action_executed": False, "execution_status": "not_dispatched"}
     if command == "convene_council" and result.get("ok") and result.get("queued"):
         return {
             **result,
@@ -3865,7 +3935,17 @@ def smac_command(
             "execution": {"action_id": result.get("action_id"), "status": "pending"},
             "next": "Observe until the native post-success FREEWHO interaction appears, then choose only a returned captive leader. The mission may instead resolve immediately if it fails.",
         }
-    return _await_deferred_action(result)
+    completed = _await_deferred_action(result)
+    if completed.get("execution_status") == "outcome_unknown":
+        try:
+            if NATIVE_OUTCOME_FENCE.pending(command_arguments) is None:
+                NATIVE_OUTCOME_FENCE.begin(command_arguments, command)
+        except OSError:
+            with ACTION_PROGRESS_LOCK:
+                RUNTIME_CIRCUITS[(match_id, session_id)] = {
+                    "code": "native_outcome_unknown", "message": "An accepted native action has no definitive completion receipt."}
+        completed["gameplay_mutations_blocked"] = True
+    return completed
 
 
 def _command_payload(choice: dict, identity: dict) -> dict:
@@ -3893,7 +3973,7 @@ def _command_payload(choice: dict, identity: dict) -> dict:
 
 def _choice_semantic_key(choice: dict) -> str:
     payload = _command_payload(choice, {})
-    for key in ("match_id", "session_id", "expected_revision"):
+    for key in ("match_id", "session_id", "expected_revision", "choice_binding_id"):
         payload.pop(key, None)
     # Prices, affected counts, risk and schedules are consent terms even when
     # the native command takes only an accept/reject enum. Revision churn must
@@ -4082,6 +4162,9 @@ def smac_execute_choice(decision_id: str, choice_id: str, text: str = "", attent
     else:
         match_id, session_id = identity.get("match_id", ""), identity.get("session_id", "")
     key = (str(match_id), str(session_id))
+    unknown = _native_outcome_block({"match_id": match_id, "session_id": session_id})
+    if unknown:
+        return unknown
     with ACTION_PROGRESS_LOCK:
         circuit = RUNTIME_CIRCUITS.get(key)
     if circuit:
@@ -4147,7 +4230,8 @@ def smac_execute_choice(decision_id: str, choice_id: str, text: str = "", attent
     with ACTION_PROGRESS_LOCK:
         progress = ACTION_PROGRESS.get(key)
         if progress is not None:
-            progress["last_result"] = "success" if response.get("ok") else "rejected"
+            progress["last_result"] = ("unknown" if response.get("execution_status") == "outcome_unknown"
+                                       else "success" if response.get("ok") else "rejected")
             progress["execution_resolution"] = execution_resolution
             progress["same_state_retry_blocked"] = bool(
                 _pre_dispatch_development_rejection(execution_resolution)
@@ -4210,6 +4294,40 @@ def smac_execute_choice(decision_id: str, choice_id: str, text: str = "", attent
         "message": incident["message"]}, "incident": incident, "journal": journal,
         "capability_gap": gap.get("gap") if isinstance(gap, dict) else None,
         "required_next": {"stop_after": True, "reason": "The incident was automatically reported."}})
+    return response
+
+
+def _unknown_choice_receipt(result: dict, decision: dict, identity: dict,
+                            decision_id: str, choice_id: str, choice: dict,
+                            selected_receipt: dict) -> dict:
+    """Persist uncertainty without claiming either rejection or completion."""
+    event = {"decision_id": decision_id, "choice_id": choice_id,
+             "selected_action": choice.get("command"), "outcome": "native_outcome_unknown",
+             "native_action_executed": None, "error": result.get("error"),
+             "accepted_action_id": result.get("accepted_action_id"),
+             "pending_invocation_id": result.get("pending_invocation_id"),
+             "native_receipt": result.get("native_receipt")}
+    try:
+        journal = controller_record_campaign_action(
+            str(identity.get("match_id") or ""), str(identity.get("session_id") or ""),
+            event, turn=decision.get("turn"), year=decision.get("year"))
+    except Exception as exc:
+        journal = {"ok": False, "error": type(exc).__name__}
+    return {**result, "ok": False, "decision_id": decision_id, "choice_id": choice_id,
+            "executed_choice": dict(selected_receipt), "journal": journal,
+            "native_action_executed": None, "execution_status": "outcome_unknown",
+            "gameplay_mutations_blocked": True,
+            "required_next": {"stop_after": True, "reason": "Reconcile the recorded native invocation; do not replay it."}}
+
+
+def _rejected_turn_handoff(response: dict, identity: dict) -> dict:
+    observed = _call("semantic_snapshot")
+    snapshot = observed.get("snapshot")
+    if observed.get("ok") and isinstance(snapshot, dict):
+        boundary = _implicit_turn_handoff(snapshot, identity)
+        if boundary:
+            response.update(boundary)
+    response.update(ok=False, native_action_executed=False, execution_status="not_dispatched")
     return response
 
 
@@ -4373,6 +4491,8 @@ def _execute_choice_once(decision_id: str, choice_id: str, text: str = "") -> di
     result = smac_command(**_command_payload(choice, identity))
     error = result.get("error") if isinstance(result, dict) else None
     error_code = error.get("code") if isinstance(error, dict) else error
+    if result.get("execution_status") == "outcome_unknown":
+        return _unknown_choice_receipt(result, decision, identity, decision_id, choice_id, choice, selected_receipt)
     if error_code != "stale_state":
         response = {
             **result,
@@ -4433,6 +4553,8 @@ def _execute_choice_once(decision_id: str, choice_id: str, text: str = "") -> di
                 },
                 turn=decision.get("turn"), year=decision.get("year"),
             )
+            if error_code == "choice_turn_changed":
+                return _rejected_turn_handoff(response, identity)
         return response
 
     # One server-side semantic rebase is permitted. The model is never asked
@@ -4472,6 +4594,9 @@ def _execute_choice_once(decision_id: str, choice_id: str, text: str = "") -> di
             None,
         )
         if replacement is not None:
+            # A fresh catalog proves current terms, not a replacement actor.
+            # Preserve the originally issued native turn/entity binding.
+            replacement = {**replacement, "choice_binding_id": decision.get("native_binding_id", "")}
             refreshed_identity = {
                 "match_id": fresh.get("match_id", identity.get("match_id", "")),
                 "session_id": fresh.get("session_id", identity.get("session_id", "")),
@@ -4480,6 +4605,17 @@ def _execute_choice_once(decision_id: str, choice_id: str, text: str = "") -> di
             rebased_former_attempt = _former_attempt_baseline(replacement, refreshed_identity, fresh)
             rebased_order_attempt = _order_attempt_baseline(replacement, refreshed_identity, fresh)
             rebased = smac_command(**_command_payload(replacement, refreshed_identity))
+            if rebased.get("execution_status") == "outcome_unknown":
+                return _unknown_choice_receipt(rebased, decision, identity, decision_id, choice_id, choice, selected_receipt)
+            if (rebased.get("error") or {}).get("code") == "choice_turn_changed":
+                response = {**rebased, "decision_id": decision_id, "choice_id": choice_id,
+                            "executed_choice": dict(selected_receipt)}
+                response["journal"] = controller_record_campaign_action(
+                    str(identity.get("match_id") or ""), str(identity.get("session_id") or ""),
+                    {"decision_id": decision_id, "choice_id": choice_id,
+                     "selected_action": choice.get("command"), "outcome": "native_rejected",
+                     "error": rebased.get("error")}, turn=decision.get("turn"), year=decision.get("year"))
+                return _rejected_turn_handoff(response, identity)
             if rebased.get("ok"):
                 response = {
                     **rebased,

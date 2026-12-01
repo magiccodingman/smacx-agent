@@ -66,7 +66,9 @@ def main():
             effects.append(copy.deepcopy(args))
             return copy.deepcopy(injected_receipt) if injected_receipt is not None else {"ok": True, "changed": True}
         assert operation == "semantic_choices", operation
-        result = {"ok": True, **identity, "kind": args["kind"], "choices": []}
+        result = {"ok": True, **identity, "kind": args["kind"], "choices": [],
+                  "choice_binding_id": "fixture-native-binding", "choice_binding_turn": 1,
+                  "choice_entity_bindings": {"units": {}, "bases": {}}}
         if injected_catalog is not None:
             result["choices"] = copy.deepcopy(injected_catalog)
             return result

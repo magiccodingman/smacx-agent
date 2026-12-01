@@ -24,14 +24,18 @@ PYTHON_SCRIPTS = (
     "checkpoint_fallback_contract_test.py",
     "checkpoint_peer_consistency_test.py",
     "checkpoint_slot_atomicity_test.py",
+    "checkpoint_transition_test.py",
     "choice_transport_error_test.py",
     "continuation_retention_test.py",
     "control_http_test.py",
     "control_plane_test.py",
+    "decision_frame_test.py",
+    "decision_recovery_test.py",
     "failed_choice_budget_test.py",
     "fair_play_world_test.py",
     "generation_settings_test.py",
     "graphiti_projection_test.py",
+    "graphiti_recovery_boundary_test.py",
     "graphiti_worker_contract_test.py",
     "harness_audit_regression_test.py",
     "harness_continuation_contract_test.py",
@@ -40,19 +44,24 @@ PYTHON_SCRIPTS = (
     "hermes_adapter_test.py",
     "human_hosted_lan_contract_test.py",
     "incident_recovery_test.py",
+    "journal_ancestry_contract_test.py",
     "journal_idempotency_index_test.py",
     "journal_internal_crash_test.py",
     "managed_action_path_contract_test.py",
     "match_briefing_contract_test.py",
+    "mcp_action_boundary_regression_test.py",
     "mcp_command_schema_test.py",
+    "native_action_binding_test.py",
     "native_observation_contract_test.py",
     "native_popup_prefix_contract_test.py",
+    "native_transport_outcome_test.py",
     "opaque_choice_execution_test.py",
     "operations_contract_test.py",
     "provider_content_liveness_test.py",
     "provider_drain_window_test.py",
     "provider_request_state_test.py",
     "publication_visibility_test.py",
+    "retired_backup_test.py",
     "rollback_world_contract_test.py",
     "runtime_context_fetch_failure_test.py",
     "runtime_context_slow_response_test.py",
@@ -119,6 +128,9 @@ def main():
                "seconds": round(time.monotonic() - started, 3), "log": log.name}
         results.append(row)
         print(json.dumps(row), flush=True)
+        if returncode:
+            print(f"--- {name}: last 120 log lines ---", flush=True)
+            print("\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-120:]), flush=True)
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
                               text=True, capture_output=True, check=False).stdout.strip()
     summary = {"source_commit": revision, "passed": sum(row["returncode"] == 0 for row in results),
