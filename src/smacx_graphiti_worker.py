@@ -14,7 +14,9 @@ import threading
 import time
 from typing import Any
 
-from smacx_graphiti import GraphitiCoreSink, GraphitiProjector, load_runtime_config
+from smacx_graphiti import (
+    PROJECTOR_NAME, GraphitiCoreSink, GraphitiProjector, identify_embedding_space, load_runtime_config,
+)
 from smacx_store import MemoryScope, SmacxStore
 
 
@@ -33,7 +35,8 @@ class RecallBroker:
         self.sink: GraphitiCoreSink | None = None
 
     async def recall(self, body: dict[str, Any]) -> dict[str, Any]:
-        if self.sink is None:
+        sink = self.sink
+        if sink is None:
             return {"ok": False, "error": "graphiti_not_ready", "facts": []}
         scope = MemoryScope(
             str(body.get("match_id", "")), str(body.get("agent_id", "")),
@@ -44,14 +47,21 @@ class RecallBroker:
         if not 2 <= len(query) <= 4000:
             return {"ok": False, "error": "invalid_graphiti_query", "facts": []}
         timeline = self.store.active_timeline_id(scope)
-        namespace = self.store.graph_namespace(scope, timeline_id=timeline)
-        facts = await self.sink.search(
+        space = getattr(sink, "embedding_space", None)
+        cursor = self.store.projection_cursor(scope, PROJECTOR_NAME, timeline_id=timeline, embedding_space=space)
+        namespace = cursor["namespace"]
+        if space and cursor["status"] != "ready":
+            return {"ok": False, "error": "graphiti_space_replay_pending", "facts": [], "namespace": namespace}
+        facts = await sink.search(
             namespace, query,
             min(max(int(body.get("limit", 6)), 1), 20),
         )
         if self.store.active_timeline_id(scope) != timeline:
             return {"ok": False, "error": "graphiti_timeline_changed", "facts": [],
                     "namespace": namespace}
+        if self.sink is not sink or (space and self.store.projection_cursor(
+                scope, PROJECTOR_NAME, timeline_id=timeline, embedding_space=space) != cursor):
+            return {"ok": False, "error": "graphiti_space_changed", "facts": [], "namespace": namespace}
         return {
             "ok": True, "facts": facts, "namespace": namespace,
             "fair_play_scope": {
@@ -134,8 +144,12 @@ def _scopes(store: SmacxStore) -> list[MemoryScope]:
 
 def _state(store: SmacxStore, status: str, *, active_scopes: int = 0,
            projected: int = 0, failed: int = 0, error: str | None = None,
-           projection: bool = False, phase: str | None = None) -> None:
+           projection: bool = False, phase: str | None = None,
+           embedding_space: str | None = None) -> None:
     now = time.time()
+    metadata = {"phase": phase or status}
+    if embedding_space is not None:
+        metadata["embedding_space"] = embedding_space
     with store.transaction() as connection:
         connection.execute(
             "INSERT INTO graphiti_runtime_state(singleton, status, backend, projected_events, failed_events, "
@@ -150,7 +164,7 @@ def _state(store: SmacxStore, status: str, *, active_scopes: int = 0,
             "ELSE graphiti_runtime_state.last_projection_unix END, last_error=excluded.last_error, "
             "metadata_json=excluded.metadata_json, updated_unix=excluded.updated_unix",
             (status, projected, failed, active_scopes, now, now if projection else None,
-             error[:2000] if error else None, json.dumps({"phase": phase or status}), now, 1 if projection else 0),
+             error[:2000] if error else None, json.dumps(metadata), now, 1 if projection else 0),
         )
 
 
@@ -253,17 +267,19 @@ async def run(database: Path, *, interval: float, limit: int) -> int:
             else:
                 scopes = _scopes(store)
                 try:
-                    _state(store, "ready", active_scopes=len(scopes), phase="projecting")
-                    config = load_runtime_config(store)
-                    if sink is None or sink_fingerprint != config.fingerprint:
+                    config = await identify_embedding_space(load_runtime_config(store))
+                    identity = (config.fingerprint, config.embedding_space)
+                    if sink is None or sink_fingerprint != identity:
                         broker.sink = None
                         if sink is not None:
                             await sink.close()
                         sink = await GraphitiCoreSink.from_config(config)
-                        sink_fingerprint = config.fingerprint
+                        sink_fingerprint = identity
                         broker.sink = sink
                         projector = GraphitiProjector(store, sink)
                     assert projector is not None
+                    _state(store, "ready", active_scopes=len(scopes), phase="projecting",
+                           embedding_space=projector.embedding_space)
                     projected = failed = 0
                     rebuild = _claim_rebuild(store)
                     if rebuild:
@@ -321,7 +337,8 @@ async def run(database: Path, *, interval: float, limit: int) -> int:
                                failed=failed,
                                error=("one_or_more_rebuilds_failed" if failed else None),
                                phase=("waiting_for_publication" if result.get("blocked")
-                                      else "rebuilding"), projection=projected > 0)
+                                      else "rebuilding"), projection=projected > 0,
+                               embedding_space=projector.embedding_space)
                         continue
                     for scope in scopes:
                         result = await projector.run_once(scope, limit=limit)
@@ -330,7 +347,7 @@ async def run(database: Path, *, interval: float, limit: int) -> int:
                     _state(store, "ready" if not failed else "degraded",
                            active_scopes=len(scopes), projected=projected, failed=failed,
                            error=("one_or_more_scope_projections_failed" if failed else None),
-                           projection=projected > 0)
+                           projection=projected > 0, embedding_space=projector.embedding_space)
                 except Exception as exc:
                     if sink is not None:
                         broker.sink = None

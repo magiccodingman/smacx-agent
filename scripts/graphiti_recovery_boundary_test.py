@@ -419,8 +419,61 @@ async def recall_selects_falkor_database():
     recalled = await sink.search("smacx_retained", "treaty", 50)
     assert [row["fact"] for row in recalled] == ["smacx_retained: treaty"]
 
+async def embedding_space_replay(root):
+    store, scope, journal = setup(root)
+    retained = belief(journal, scope, "retained")
+    checkpoint = journal.append(scope, "checkpoint.native", {})
+    future = belief(journal, scope, "discarded")
+    old = FakeSink()
+    assert (await GraphitiProjector(store, old).rebuild(scope))["ok"]
+    old_cursor = store.projection_cursor(scope, "graphiti-v1")
+    assert old_cursor["last_event_id"] == future["event_id"]
+
+    fork(journal, scope, "timeline-space-child", "timeline-main", checkpoint)
+    activate(store, scope, "timeline-space-child")
+    child = belief(journal, scope, "child")
+    current = FakeSink()
+    current.embedding_space = "2048:v2"
+    current.by_uuid = old.by_uuid
+    projector = GraphitiProjector(store, current)
+    broker = RecallBroker(store, asyncio.get_running_loop())
+    broker.sink = current
+    body = {"match_id": scope.match_id, "agent_id": scope.agent_id,
+            "perspective_id": scope.perspective_id, "query": "treaty"}
+    assert (await broker.recall(body))["error"] == "graphiti_space_replay_pending"
+    first = await projector.run_once(scope, limit=1)
+    assert first["cursor"]["status"] == "building"
+    assert (await broker.recall(body))["error"] == "graphiti_space_replay_pending"
+    completed = await GraphitiProjector(store, current).replace_timeline(
+        scope, retired_namespaces=[old_cursor["namespace"]], limit=1)
+    assert completed["complete"] and completed["cursor"]["status"] == "ready"
+    retired_in_space = store.graph_embedding_namespace(old_cursor["namespace"], current.embedding_space)
+    assert completed["retired_namespaces_cleared"] == [retired_in_space]
+    assert old_cursor["namespace"] not in current.cleared
+    assert episode_ids(current, completed["namespace"]) == [retained["event_id"], child["event_id"]]
+    assert episode_ids(old, old_cursor["namespace"]) == [retained["event_id"], future["event_id"]]
+    assert store.projection_cursor(scope, "graphiti-v1", timeline_id="timeline-main") == old_cursor
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_search(_namespace, _query, _limit):
+        entered.set()
+        await release.wait()
+        return [{"fact": "old reply"}]
+
+    current.search = slow_search
+    pending = asyncio.create_task(broker.recall(body))
+    await entered.wait()
+    broker.sink = old
+    release.set()
+    result = await pending
+    assert result["error"] == "graphiti_space_changed" and result["facts"] == []
+
+
 async def exercise(root):
     await recall_selects_falkor_database()
+    await embedding_space_replay(root / "embedding-space")
     await inherited_projection(root / "inherited")
     await extraction_generation_fence(root / "late-success", fail=False)
     await extraction_generation_fence(root / "late-failure", fail=True)
@@ -457,6 +510,7 @@ def main() -> int:
         "obsolete_queued_generation_rejected": True,
         "recall_generation_fenced": True,
         "recall_bound_to_existing_falkor_database": True,
+        "embedding_space_has_independent_graph_and_cursor": True,
         "short_and_full_publication_barriers_not_complete": True,
         "blocked_rebuild_durably_deferred_without_starvation": True,
         "publication_advance_allows_complete_rebuild": True,

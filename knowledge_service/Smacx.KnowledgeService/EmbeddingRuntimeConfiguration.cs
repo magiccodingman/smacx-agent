@@ -106,6 +106,10 @@ public sealed class GraphEmbeddingFacade(
     EmbeddingAuditStore audit,
     ILogger<GraphEmbeddingFacade> logger)
 {
+    public string? SpaceId() => configuration.Mode == "local"
+        ? services.GetRequiredService<ITextEmbeddingService>().ModelInfo?.EmbeddingSpaceFingerprint
+        : configuration.SpaceId;
+
     public async Task<EmbeddingGenerationResult> EmbedAsync(
         IReadOnlyList<string> inputs, CancellationToken cancellationToken,
         string purpose = "graphiti_projection")

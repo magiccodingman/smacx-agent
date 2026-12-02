@@ -538,6 +538,20 @@ public sealed class KnowledgeCorpus(
             .Text(KnowledgeSystemFields.Body, 45, SemanticMode.Chunked, required: true)
             .Text("source", required: true, filterable: true)
             .Build();
+        var persistedSchema = await storage.GetSchemaAsync(schema.Id, cancellationToken);
+        if (persistedSchema is not null)
+        {
+            // The source hash includes field IDs. Keep the IDs for existing
+            // keys so reopening the corpus does not invalidate unchanged pages.
+            var persistedIds = persistedSchema.Fields.ToDictionary(field => field.Key,
+                field => field.Id, StringComparer.OrdinalIgnoreCase);
+            schema = schema with
+            {
+                Fields = schema.Fields.Select(field => persistedIds.TryGetValue(field.Key, out var id)
+                    ? field with { Id = id }
+                    : field).ToArray(),
+            };
+        }
         schemaId = (await store.EnsureSchemaAsync(schema, cancellationToken)).Id;
     }
 
