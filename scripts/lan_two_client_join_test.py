@@ -257,7 +257,7 @@ def drain_opening_planetfall(port: int, label: str, maximum: int = 8) -> tuple[d
             command="acknowledge_popup",
             match_id=choices["match_id"],
             session_id=choices["session_id"],
-            expected_revision=choices["revision"],
+            choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
         )
         if not acknowledged.get("ok") \
                 or not acknowledged.get("popup_label", "").startswith("PLANETFALL"):
@@ -322,7 +322,7 @@ def drain_opening_planetfall_pair(maximum: int = 8) -> tuple[dict, dict, int, in
                 command="acknowledge_popup",
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
 
         with ThreadPoolExecutor(max_workers=len(active_sides)) as executor:
@@ -461,7 +461,7 @@ def resolve_opening_interactions_pair(
                 **arguments,
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
 
         with ThreadPoolExecutor(max_workers=len(actions)) as executor:
@@ -671,7 +671,7 @@ def open_paired_human_diplomacy(
             faction_id=join_faction_id,
             match_id=diplomacy_choices["match_id"],
             session_id=diplomacy_choices["session_id"],
-            expected_revision=diplomacy_choices["revision"],
+            choice_binding_id=diplomacy_choices["choice_binding_id"], expected_revision=diplomacy_choices["revision"],
         )
         if not opened.get("ok") or not opened.get("queued"):
             raise AssertionError(f"human {label} channel did not queue: {opened}")
@@ -736,7 +736,7 @@ def respond_human_diplomacy_fresh(
             response=response,
             match_id=latest_choices["match_id"],
             session_id=latest_choices["session_id"],
-            expected_revision=latest_choices["revision"],
+            choice_binding_id=latest_choices["choice_binding_id"], expected_revision=latest_choices["revision"],
         )
         if latest_result.get("ok"):
             return latest_result, latest_choices
@@ -776,7 +776,7 @@ def finish_human_diplomacy_fresh(
             command="finish_human_diplomacy",
             match_id=latest_choices["match_id"],
             session_id=latest_choices["session_id"],
-            expected_revision=latest_choices["revision"],
+            choice_binding_id=latest_choices["choice_binding_id"], expected_revision=latest_choices["revision"],
         )
         if latest_result.get("ok"):
             return latest_result, latest_choices
@@ -806,7 +806,7 @@ def interaction_command_fresh(
             command=command,
             match_id=latest_choices["match_id"],
             session_id=latest_choices["session_id"],
-            expected_revision=latest_choices["revision"],
+            choice_binding_id=latest_choices["choice_binding_id"], expected_revision=latest_choices["revision"],
             **parameters,
         )
         if latest_result.get("ok") \
@@ -973,7 +973,7 @@ def exercise_multiplayer_ai_contact(host_faction_id: int) -> None:
         faction_id=counterpart,
         match_id=diplomacy_choices["match_id"],
         session_id=diplomacy_choices["session_id"],
-        expected_revision=diplomacy_choices["revision"],
+        choice_binding_id=diplomacy_choices["choice_binding_id"], expected_revision=diplomacy_choices["revision"],
     )
     if not opened.get("ok") or not opened.get("queued"):
         raise AssertionError(f"AI diplomatic channel did not queue: {opened}")
@@ -1025,7 +1025,7 @@ def exercise_multiplayer_ai_contact(host_faction_id: int) -> None:
                 response="accept",
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
             saw_contact = True
         elif label.startswith("INTRO"):
@@ -1041,7 +1041,7 @@ def exercise_multiplayer_ai_contact(host_faction_id: int) -> None:
                 command="continue_diplomacy",
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
             saw_greeting = True
         elif label == "DIPLO":
@@ -1063,7 +1063,7 @@ def exercise_multiplayer_ai_contact(host_faction_id: int) -> None:
                 option="finish",
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
             saw_main_menu = True
         elif label.startswith("TRADETECH") or label.startswith("DEMANDTECH"):
@@ -1097,7 +1097,7 @@ def exercise_multiplayer_ai_contact(host_faction_id: int) -> None:
                 response="reject",
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
             saw_technology_offer = True
         elif label == "SWEARAPACT":
@@ -1126,7 +1126,7 @@ def exercise_multiplayer_ai_contact(host_faction_id: int) -> None:
                 response="reject",
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
         elif [
             choice.get("command") for choice in choices.get("choices", [])
@@ -1138,7 +1138,7 @@ def exercise_multiplayer_ai_contact(host_faction_id: int) -> None:
                 command="acknowledge_popup",
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
         else:
             raise AssertionError(
@@ -1536,7 +1536,7 @@ def exercise_multiplayer_auto_explore() -> None:
     result = request(
         HOST_PORT, "semantic_command", command="auto_explore_unit",
         unit_id=unit_id, match_id=choices["match_id"],
-        session_id=choices["session_id"], expected_revision=choices["revision"],
+        session_id=choices["session_id"], choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
     )
     if not result.get("ok") or result.get("persistent") is not True:
         raise AssertionError(f"guarded LAN Explore failed: {result}")
@@ -1552,7 +1552,7 @@ def exercise_multiplayer_auto_explore() -> None:
     result = request(
         HOST_PORT, "semantic_command", command="activate_unit",
         unit_id=unit_id, match_id=choices["match_id"],
-        session_id=choices["session_id"], expected_revision=choices["revision"],
+        session_id=choices["session_id"], choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
     )
     if not result.get("ok") or result.get("old_automation") != "auto_explore":
         raise AssertionError(f"guarded LAN Explore cancellation failed: {result}")
@@ -1937,7 +1937,7 @@ def main() -> int:
             response="accept",
             match_id=host_diplomacy_choices["match_id"],
             session_id=host_diplomacy_choices["session_id"],
-            expected_revision=host_diplomacy_choices["revision"],
+            choice_binding_id=host_diplomacy_choices["choice_binding_id"], expected_revision=host_diplomacy_choices["revision"],
         )
         if not host_acceptance.get("ok"):
             raise AssertionError(
@@ -1987,7 +1987,7 @@ def main() -> int:
                 response="accept",
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
             if not accepted.get("ok"):
                 raise AssertionError(
@@ -2161,7 +2161,7 @@ def main() -> int:
             target_tile_id=combat_move["target_tile_id"],
             match_id=combat_choices["match_id"],
             session_id=combat_choices["session_id"],
-            expected_revision=combat_choices["revision"],
+            choice_binding_id=combat_choices["choice_binding_id"], expected_revision=combat_choices["revision"],
         )
         if not combat_queued.get("ok") or not combat_queued.get("queued"):
             raise AssertionError(
@@ -2249,7 +2249,7 @@ def main() -> int:
             target_tile_id=safe_move["target_tile_id"],
             match_id=safe_move_choices["match_id"],
             session_id=safe_move_choices["session_id"],
-            expected_revision=safe_move_choices["revision"],
+            choice_binding_id=safe_move_choices["choice_binding_id"], expected_revision=safe_move_choices["revision"],
         )
         if not moved.get("ok") or not moved.get("queued"):
             raise AssertionError(f"validated native LAN move was not queued: {moved}")
@@ -2300,7 +2300,7 @@ def main() -> int:
             unit_id=skip_unit_id,
             match_id=skip_choices["match_id"],
             session_id=skip_choices["session_id"],
-            expected_revision=skip_choices["revision"],
+            choice_binding_id=skip_choices["choice_binding_id"], expected_revision=skip_choices["revision"],
         )
         if not skipped.get("ok") or skipped.get("command") != "skip_unit":
             raise AssertionError(f"guarded native LAN skip failed: {skipped}")
@@ -2333,7 +2333,7 @@ def main() -> int:
                 unit_id=unit_id,
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
             if not result.get("ok") or result.get("command") != command:
                 raise AssertionError(f"guarded LAN {command} failed: {result}")
@@ -2371,7 +2371,7 @@ def main() -> int:
             command="end_turn",
             match_id=management["match_id"],
             session_id=management["session_id"],
-            expected_revision=management["revision"],
+            choice_binding_id=management["choice_binding_id"], expected_revision=management["revision"],
         )
         if not ended.get("ok") or ended.get("command") != "end_turn":
             raise AssertionError(f"guarded native LAN end turn failed: {ended}")
@@ -2411,7 +2411,7 @@ def main() -> int:
             unit_id=explore_unit_id,
             match_id=explore_choices["match_id"],
             session_id=explore_choices["session_id"],
-            expected_revision=explore_choices["revision"],
+            choice_binding_id=explore_choices["choice_binding_id"], expected_revision=explore_choices["revision"],
         )
         if not explored.get("ok") or explored.get("command") != "auto_explore_unit":
             raise AssertionError(f"guarded LAN Explore failed: {explored}")
@@ -2441,7 +2441,7 @@ def main() -> int:
             unit_id=explore_unit_id,
             match_id=activate_choices["match_id"],
             session_id=activate_choices["session_id"],
-            expected_revision=activate_choices["revision"],
+            choice_binding_id=activate_choices["choice_binding_id"], expected_revision=activate_choices["revision"],
         )
         if not activated.get("ok") or activated.get("old_automation") != "auto_explore":
             raise AssertionError(f"guarded LAN Explore activation failed: {activated}")
@@ -2514,7 +2514,7 @@ def main() -> int:
             item_id=production_choice["item_id"],
             match_id=production_choices["match_id"],
             session_id=production_choices["session_id"],
-            expected_revision=production_choices["revision"],
+            choice_binding_id=production_choices["choice_binding_id"], expected_revision=production_choices["revision"],
         )
         if not production_result.get("ok") \
                 or production_result.get("item_id") != production_choice["item_id"]:
@@ -2576,7 +2576,7 @@ def main() -> int:
             item_id=queue_append["item_id"],
             match_id=queue_choices["match_id"],
             session_id=queue_choices["session_id"],
-            expected_revision=queue_choices["revision"],
+            choice_binding_id=queue_choices["choice_binding_id"], expected_revision=queue_choices["revision"],
         )
         if not queue_append_result.get("ok") \
                 or queue_append_result.get("queue_position") \
@@ -2624,7 +2624,7 @@ def main() -> int:
             queue_position=queue_remove["queue_position"],
             match_id=removal_choices["match_id"],
             session_id=removal_choices["session_id"],
-            expected_revision=removal_choices["revision"],
+            choice_binding_id=removal_choices["choice_binding_id"], expected_revision=removal_choices["revision"],
         )
         if not queue_remove_result.get("ok") \
                 or queue_remove_result.get("removed_item_id") \
@@ -2673,7 +2673,7 @@ def main() -> int:
             manage_production=governor_choice["manage_production"],
             match_id=governor_choices["match_id"],
             session_id=governor_choices["session_id"],
-            expected_revision=governor_choices["revision"],
+            choice_binding_id=governor_choices["choice_binding_id"], expected_revision=governor_choices["revision"],
         )
         if not governor_result.get("ok") or governor_result.get("changed") is not True:
             raise AssertionError(
@@ -2717,7 +2717,7 @@ def main() -> int:
             active=permission_choice["active"],
             match_id=permission_choices["match_id"],
             session_id=permission_choices["session_id"],
-            expected_revision=permission_choices["revision"],
+            choice_binding_id=permission_choices["choice_binding_id"], expected_revision=permission_choices["revision"],
         )
         if not permission_result.get("ok"):
             raise AssertionError(
@@ -2759,7 +2759,7 @@ def main() -> int:
                 manage_production=manual_toggle["manage_production"],
                 match_id=manual_governor_choices["match_id"],
                 session_id=manual_governor_choices["session_id"],
-                expected_revision=manual_governor_choices["revision"],
+                choice_binding_id=manual_governor_choices["choice_binding_id"], expected_revision=manual_governor_choices["revision"],
             )
             if not disabled_governor.get("ok"):
                 raise AssertionError(
@@ -2809,7 +2809,7 @@ def main() -> int:
             citizen_id=worker_to_specialist["citizen_id"],
             match_id=citizen_choices["match_id"],
             session_id=citizen_choices["session_id"],
-            expected_revision=citizen_choices["revision"],
+            choice_binding_id=citizen_choices["choice_binding_id"], expected_revision=citizen_choices["revision"],
         )
         if not converted.get("ok"):
             raise AssertionError(
@@ -2856,7 +2856,7 @@ def main() -> int:
             tile_index=specialist_to_worker["tile_index"],
             match_id=worker_choices["match_id"],
             session_id=worker_choices["session_id"],
-            expected_revision=worker_choices["revision"],
+            choice_binding_id=worker_choices["choice_binding_id"], expected_revision=worker_choices["revision"],
         )
         if not reassigned.get("ok"):
             raise AssertionError(
@@ -2908,7 +2908,7 @@ def main() -> int:
             labs=allocation_choice["labs"],
             match_id=allocation_choices["match_id"],
             session_id=allocation_choices["session_id"],
-            expected_revision=allocation_choices["revision"],
+            choice_binding_id=allocation_choices["choice_binding_id"], expected_revision=allocation_choices["revision"],
         )
         if not allocation_result.get("ok") \
                 or allocation_result.get("allocation") != {
@@ -2969,7 +2969,7 @@ def main() -> int:
             priority=research_choice["priority"],
             match_id=research_choices["match_id"],
             session_id=research_choices["session_id"],
-            expected_revision=research_choices["revision"],
+            choice_binding_id=research_choices["choice_binding_id"], expected_revision=research_choices["revision"],
         )
         if not research_result.get("ok") \
                 or research_result.get("priority") != research_choice["priority"]:
@@ -3055,7 +3055,7 @@ def main() -> int:
             **desired_social,
             match_id=social_choices["match_id"],
             session_id=social_choices["session_id"],
-            expected_revision=social_choices["revision"],
+            choice_binding_id=social_choices["choice_binding_id"], expected_revision=social_choices["revision"],
         )
         returned_social = {
             key: social_result.get("selected", {}).get(key, {}).get("model_id")

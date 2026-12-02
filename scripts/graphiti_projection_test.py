@@ -148,7 +148,9 @@ async def exercise() -> dict:
         replaced = await projector.replace_timeline(
             alpha, retired_namespaces=[alpha_namespace], limit=2,
         )
-        if not replaced.get("ok") \
+        if not replaced.get("ok") or not replaced.get("complete") \
+                or replaced.get("projected") != 3 or len(sink.episodes) != 3 \
+                or {json.loads(item.body)["event_id"] for item in sink.episodes} != set(alpha_events) \
                 or replaced.get("retired_namespaces_cleared") != [alpha_namespace] \
                 or sink.cleared[-2:] != [restored_namespace, alpha_namespace] \
                 or any(item.group_id != restored_namespace for item in sink.episodes) \
@@ -164,6 +166,7 @@ async def exercise() -> dict:
             "sqlite_projection_cursor_is_rebuildable": True,
             "routine_events_excluded": True,
             "restored_timeline_rebuilt_before_retired_graph_gc": True,
+            "inherited_pre_checkpoint_episodes_preserved": True,
         }
 
 

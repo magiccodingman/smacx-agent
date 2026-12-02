@@ -528,17 +528,24 @@ class OperationsManager:
             }
             secret_count = self._copy_secrets(temporary_path / "secrets") if include_secrets else 0
             workers: list[dict[str, Any]] = []
+            released_workers: list[dict[str, Any]] = []
             harnesses: list[dict[str, Any]] = []
             if include_workers:
+                worker_specs = []
+                for spec in self.control.list_worker_specs():
+                    if (spec.get("desired_status") == "retired"
+                            and spec.get("observed_status") == "retired"
+                            and spec.get("network", {}).get("storage_released") is True):
+                        released_workers.append({"instance_id": spec["instance_id"],
+                            "volume_name": spec["data_volume"], "storage_released": True,
+                            "retained_history": "database_and_campaign_archive"})
+                    else:
+                        worker_specs.append(spec)
                 if self.worker_manager is None:
-                    with self.store.transaction() as connection:
-                        worker_total = int(connection.execute(
-                            "SELECT count(*) FROM worker_specs"
-                        ).fetchone()[0])
-                    if worker_total:
+                    if worker_specs:
                         raise WorkerManagerError("worker_backup_manager_unavailable")
                 else:
-                    for spec in self.control.list_worker_specs():
+                    for spec in worker_specs:
                         self._backup_worker_volume(temporary_path.name, str(spec["instance_id"]),
                                                    str(spec["data_volume"]))
                         archive = temporary_path / "workers" / f"{spec['instance_id']}.tar.gz"
@@ -590,6 +597,7 @@ class OperationsManager:
                 "specialist_traces": specialist_trace_result,
                 "secrets": {"included": include_secrets, "count": secret_count},
                 "workers": workers,
+                "released_workers": released_workers,
                 "harnesses": harnesses,
             }
             manifest_path = temporary_path / "manifest.json"

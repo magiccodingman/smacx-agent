@@ -7,6 +7,7 @@ import json
 import sys
 import time
 
+from native_command_guard import catalog_guard, same_catalog_state, same_selected_unit
 from semantic_playthrough import handle_interaction
 from smacx_controller import bridge_request, new_game
 
@@ -23,6 +24,7 @@ def command(choices: dict, command_name: str, unit_id: int, **arguments: object)
         match_id=choices["match_id"],
         session_id=choices["session_id"],
         expected_revision=choices["revision"],
+        choice_binding_id=choices["choice_binding_id"],
         **arguments,
     )
 
@@ -55,23 +57,60 @@ def main() -> int:
             continue
         held_id = int(units[0]["id"])
         doomed_id = int(units[1]["id"])
-        held = command(choices(held_id), "hold_unit", held_id)
+        held_ref = units[0]["own_unit_ref"]
+        doomed_ref = units[1]["own_unit_ref"]
+        held = command(same_selected_unit(units[0], choices(held_id)), "hold_unit", held_id)
         held_choices = choices(held_id)
+        same_selected_unit(units[0], held_choices)
         activate_present = any(item.get("command") == "activate_unit"
                                for item in held_choices.get("choices", []))
         activated = command(held_choices, "activate_unit", held_id)
 
         doomed_choices = choices(doomed_id)
+        same_selected_unit(units[1], doomed_choices)
         refused = command(doomed_choices, "disband_unit", doomed_id)
+        doomed_choices = same_catalog_state(doomed_choices, choices(doomed_id))
         disbanded = command(doomed_choices, "disband_unit", doomed_id, confirm_disband=1)
+        assert disbanded.get("ok") and disbanded.get("queued"), disbanded
+        before_confirmation = bridge_request("list_units", scope="own")["items"]
+        assert any(unit.get("own_unit_ref") == doomed_ref for unit in before_confirmation), before_confirmation
+        # Queue acceptance opens the stock confirmation; it does not delete the unit.
+        confirmation_deadline = time.monotonic() + 10
+        while time.monotonic() < confirmation_deadline:
+            popup = bridge_request("semantic_snapshot")["snapshot"]["interaction"]
+            if popup.get("popup_label") in ("DISBAND", "DISBAND2"):
+                confirmation = bridge_request("semantic_choices", kind="interaction")
+                assert any(item.get("command") == "respond_to_unit_disband"
+                           and item.get("response") == "proceed"
+                           for item in confirmation.get("choices", [])), confirmation
+                confirmed = bridge_request(
+                    "semantic_command", command="respond_to_unit_disband",
+                    response="proceed", confirm_disband=1, **catalog_guard(confirmation),
+                )
+                assert confirmed.get("ok"), confirmed
+                break
+            status = bridge_request("action_status", action_id=disbanded["action_id"])
+            assert status.get("action", {}).get("status") not in ("rejected", "outcome_unknown"), status
+            time.sleep(0.1)
+        else:
+            raise AssertionError("Native disband confirmation did not appear")
+        completion_deadline = time.monotonic() + 10
+        while time.monotonic() < completion_deadline:
+            status = bridge_request("action_status", action_id=disbanded["action_id"])
+            if status.get("action", {}).get("status") != "pending":
+                break
+            time.sleep(0.1)
+        assert status.get("action", {}).get("status") == "completed", status
         remaining = bridge_request("list_units", scope="own")["items"]
-        activated_unit = next((unit for unit in remaining if int(unit["id"]) == held_id), None)
+        activated_unit = next((unit for unit in remaining if unit.get("own_unit_ref") == held_ref), None)
         emit("results", {
             "held": held,
             "activate_present": activate_present,
             "activated": activated,
             "refused": refused,
             "disbanded": disbanded,
+            "confirmed": confirmed,
+            "completed": status,
             "remaining": remaining,
         })
         passed = (
@@ -81,6 +120,7 @@ def main() -> int:
             and activated.get("ready")
             and refused.get("error", {}).get("code") == "disband_confirmation_required"
             and disbanded.get("ok")
+            and not any(unit.get("own_unit_ref") == doomed_ref for unit in remaining)
             and len(remaining) == len(units) - 1
             and activated_unit is not None
             and activated_unit["order_name"] == "none"

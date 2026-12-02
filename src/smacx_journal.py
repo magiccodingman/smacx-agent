@@ -9,7 +9,8 @@ repository.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections import OrderedDict
+from contextlib import ExitStack, contextmanager
 import copy
 import fcntl
 import hashlib
@@ -35,6 +36,9 @@ KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 COLLECTION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 MAX_EVENT_BYTES = 256_000
 MAX_NOTE_BYTES = 24_000
+MAX_REPLAY_CACHE_ENTRIES = 8
+MAX_PREFIX_CACHE_ENTRIES = 16
+MAX_TIMELINE_DEPTH = 64
 
 
 class JournalError(RuntimeError):
@@ -92,7 +96,8 @@ class CampaignJournal:
                 root = database.parent / "campaigns"
         self.root = root.expanduser().resolve()
         self._timeline_resolver = timeline_resolver
-        self._replay_cache: dict[str, dict[str, Any]] = {}
+        self._replay_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._prefix_indexes: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._idempotency_event_index: dict[str, dict[str, Any]] = {}
         self._recovered_heads: dict[str, tuple[Any, ...]] = {}
         self._cache_lock = threading.RLock()
@@ -177,6 +182,124 @@ class CampaignJournal:
         if event.get("event_hash") != actual:
             raise JournalError("journal_invalid_event_hash")
 
+    def _validated_manifest(self, scope: MemoryScope, timeline: str) -> dict[str, Any]:
+        path = self.perspective_root(scope, timeline) / "manifest.json"
+        raw = self._load(path, None)
+        if path.exists() and (not isinstance(raw, dict) or raw.get("schema") != self.schema):
+            raise JournalError("journal_invalid_manifest")
+        manifest = self._manifest(scope, timeline) if raw is None else raw
+        if (type(manifest.get("sequence")) is not int or manifest["sequence"] < 0
+                or not re.fullmatch(r"[0-9a-f]{64}", str(manifest.get("head_hash", "")))
+                or any(manifest.get(key) != value for key, value in (
+                    ("match_id", scope.match_id), ("agent_id", scope.agent_id),
+                    ("perspective_id", scope.perspective_id), ("timeline_id", timeline)))):
+            raise JournalError("journal_invalid_manifest_identity_or_head")
+        return manifest
+
+    def _prefix_index_locked(self, scope: MemoryScope, timeline: str,
+                             target_hash: str) -> tuple[list[dict[str, Any]], int]:
+        """Verify a required immutable prefix, retaining addresses, not payloads.
+
+        An ancestor's discarded suffix is intentionally not validated. Cached
+        prefixes are append-only protocol data; each event returned to a caller
+        is still checked against its verified predecessor and recorded hash.
+        """
+        if not re.fullmatch(r"[0-9a-f]{64}", target_hash):
+            raise JournalError("invalid_journal_fork_hash")
+        if target_hash == "0" * 64:
+            return [], 0
+        directory = self.perspective_root(scope, timeline) / "events"
+        signature = directory.stat().st_mtime_ns if directory.is_dir() else None
+        key = str(directory)
+        with self._cache_lock:
+            index = self._prefix_indexes.get(key)
+            if index is not None and index["signature"] == signature \
+                    and target_hash in index["hashes"]:
+                self._prefix_indexes.move_to_end(key)
+                return index["entries"], index["hashes"][target_hash]
+        files = sorted(directory.glob("*.json")) if directory.is_dir() else []
+        # Another writer may have appended a suffix. Preserve the verified
+        # prefix only if its complete filename/sequence chain is unchanged.
+        if index is None or len(files) < len(index["entries"]) or any(
+                file.name != entry["filename"]
+                for file, entry in zip(files, index["entries"])):
+            index = {"entries": [], "hashes": {}, "signature": None}
+        else:
+            index = {"entries": list(index["entries"]),
+                     "hashes": dict(index["hashes"]), "signature": signature}
+        entries = index["entries"]
+        if target_hash not in index["hashes"]:
+            previous = entries[-1]["event_hash"] if entries else "0" * 64
+            for file in files[len(entries):]:
+                event = self._load(file, None)
+                sequence = len(entries) + 1
+                self._validate_event(event, scope, timeline, sequence, previous, file.name)
+                entry = {"filename": file.name, "sequence": sequence,
+                         "event_id": event["event_id"], "event_hash": event["event_hash"],
+                         "previous_hash": previous}
+                entries.append(entry)
+                previous = event["event_hash"]
+                index["hashes"][previous] = sequence
+                if previous == target_hash:
+                    break
+        if target_hash not in index["hashes"]:
+            raise JournalError("journal_timeline_target_not_found")
+        index["signature"] = signature
+        with self._cache_lock:
+            self._prefix_indexes[key] = index
+            self._prefix_indexes.move_to_end(key)
+            while len(self._prefix_indexes) > MAX_PREFIX_CACHE_ENTRIES:
+                self._prefix_indexes.popitem(last=False)
+        return entries, index["hashes"][target_hash]
+
+    @contextmanager
+    def _verified_history(self, scope: MemoryScope, timeline: str, *,
+                          target_hash: str | None = None,
+                          locked_timeline: str = "", recover_active: bool = False,
+                          forbidden_timeline: str = "", root_locked: bool = False):
+        """Hold the active child and its ancestors while reading exact prefixes.
+
+        Locks are acquired child-to-parent, matching replay/fork traversal. No
+        writer holds a parent lock while trying to acquire a child lock.
+        """
+        segments: list[dict[str, Any]] = []
+        visited: set[str] = set()
+        with ExitStack() as locks:
+            if not root_locked:
+                locks.enter_context(self._locked(self.root, shared=True))
+            def visit(current: str, cutoff: str | None, *, active: bool = False):
+                if current == forbidden_timeline or current in visited or len(visited) >= MAX_TIMELINE_DEPTH:
+                    raise JournalError("journal_timeline_cycle_or_depth")
+                visited.add(current)
+                path = self.perspective_root(scope, current)
+                if current != locked_timeline:
+                    locks.enter_context(self._locked(path))
+                manifest = (self._recover_suffix_locked(scope, current, path)
+                            if active and recover_active else self._validated_manifest(scope, current))
+                parent = manifest.get("parent_timeline_id")
+                if parent:
+                    parent_id = _safe_identity(str(parent), "parent_timeline_id")
+                    fork_hash = str(manifest.get("forked_from_event_hash") or "")
+                    if not re.fullmatch(r"[0-9a-f]{64}", fork_hash):
+                        raise JournalError("invalid_journal_fork_hash")
+                    visit(parent_id, fork_hash)
+                required = str(manifest["head_hash"]) if cutoff is None else cutoff
+                entries, count = self._prefix_index_locked(scope, current, required)
+                segments.append({"timeline_id": current, "manifest": manifest,
+                                 "entries": entries, "count": count, "head_hash": required})
+            visit(timeline, target_hash, active=True)
+            yield segments
+
+    def _read_indexed_event(self, scope, segment, entry):
+        timeline = segment["timeline_id"]
+        file = self.perspective_root(scope, timeline) / "events" / entry["filename"]
+        event = self._load(file, None)
+        self._validate_event(event, scope, timeline, entry["sequence"],
+                             entry["previous_hash"], entry["filename"])
+        if event["event_hash"] != entry["event_hash"]:
+            raise JournalError("journal_verified_prefix_changed")
+        return event
+
     def _recover_suffix_locked(self, scope, timeline, path):
         """Reconcile installed canonical events before returning/allocating a head.
 
@@ -191,7 +314,7 @@ class CampaignJournal:
         manifest = self._manifest(scope, timeline)
         directory = path / "events"
         signature = (directory.stat().st_mtime_ns if directory.is_dir() else None,
-                     manifest.get("sequence"), manifest.get("head_hash"))
+                     manifest.get("sequence"), manifest.get("head_hash"), manifest.get("last_event_id"))
         if any(manifest.get(key) != value for key, value in (
                 ("match_id", scope.match_id), ("agent_id", scope.agent_id),
                 ("perspective_id", scope.perspective_id), ("timeline_id", timeline))):
@@ -199,31 +322,35 @@ class CampaignJournal:
         if self._recovered_heads.get(str(path)) == signature:
             return manifest
         head_sequence = int(manifest.get("sequence") or 0)
-        previous = "0" * 64
         recovered = dict(manifest)
         files = sorted(directory.glob("*.json")) if directory.is_dir() else []
         if head_sequence < 0 or head_sequence > len(files):
             raise JournalError("journal_manifest_sequence_mismatch")
-        for sequence, event_file in enumerate(files, 1):
+        entries, verified_count = self._prefix_index_locked(
+            scope, timeline, str(manifest.get("head_hash") or ""))
+        if verified_count != head_sequence:
+            raise JournalError("journal_manifest_head_mismatch")
+        previous = entries[head_sequence - 1]["event_hash"] if head_sequence else "0" * 64
+        if head_sequence:
+            tail_id = entries[head_sequence - 1]["event_id"]
+            if manifest.get("last_event_id") not in (None, tail_id):
+                raise JournalError("journal_manifest_tail_mismatch")
+            recovered["last_event_id"] = tail_id
+        for sequence, event_file in enumerate(files[head_sequence:], head_sequence + 1):
             event = self._load(event_file, None)
             self._validate_event(event, scope, timeline, sequence, previous, event_file.name)
             previous = event["event_hash"]
-            if sequence == head_sequence and previous != manifest.get("head_hash"):
-                raise JournalError("journal_manifest_head_mismatch")
-            if sequence > head_sequence:
-                recovered.update(sequence=sequence, head_hash=previous,
-                    last_event_id=event["event_id"], updated_unix=event["recorded_unix"])
-                for field in ("turn", "year"):
-                    if event.get(field) is not None:
-                        recovered["last_" + field] = event[field]
-        if head_sequence == 0 and manifest.get("head_hash") != "0" * 64:
-            raise JournalError("journal_manifest_head_mismatch")
+            recovered.update(sequence=sequence, head_hash=previous,
+                last_event_id=event["event_id"], updated_unix=event["recorded_unix"])
+            for field in ("turn", "year"):
+                if event.get(field) is not None:
+                    recovered["last_" + field] = event[field]
         if len(files) > head_sequence:
             _atomic_json(path / "manifest.json", recovered)
             self._replay_cache.pop(str(path), None)
             self._update_catalog(scope, timeline, recovered)
-        self._recovered_heads[str(path)] = (signature[0], recovered["sequence"], recovered["head_hash"])
-        while len(self._recovered_heads) > 2:
+        self._recovered_heads[str(path)] = (signature[0], recovered["sequence"], recovered["head_hash"], recovered.get("last_event_id"))
+        while len(self._recovered_heads) > MAX_PREFIX_CACHE_ENTRIES:
             self._recovered_heads.pop(next(iter(self._recovered_heads)))
         return recovered
 
@@ -338,7 +465,7 @@ class CampaignJournal:
                     "sequence": sequence,
                 })
             self._recovered_heads[str(path)] = ((path / "events").stat().st_mtime_ns,
-                                                sequence, body["event_hash"])
+                                                sequence, body["event_hash"], body["event_id"])
             self._update_catalog(scope, timeline, manifest)
             cache_key = str(path)
             with self._cache_lock:
@@ -506,123 +633,135 @@ class CampaignJournal:
         new_timeline_id = _safe_identity(new_timeline_id, "timeline_id")
         if not re.fullmatch(r"[0-9a-f]{64}", native_save_sha256):
             raise JournalError("invalid_native_save_digest")
-        path = self.perspective_root(scope, new_timeline_id)
-        if path.exists():
-            existing = self._manifest(scope, new_timeline_id)
-            expected_parent = self.timeline_id(scope, parent_timeline_id)
-            expected_hash = from_event_hash or str(
-                self._manifest(scope, expected_parent)["head_hash"]
-            )
-            if existing.get("parent_timeline_id") == expected_parent \
-                    and existing.get("forked_from_event_hash") == expected_hash \
-                    and existing.get("native_save_sha256") == native_save_sha256:
-                return existing
-            raise JournalError("timeline_already_exists")
         parent_timeline = self.timeline_id(scope, parent_timeline_id)
-        current = self._manifest(scope, parent_timeline)
-        fork_hash = from_event_hash or str(current["head_hash"])
-        # Refuse dangling branch points. A future rewind may choose any
-        # checkpoint event in the parent, but the child must always have a
-        # fully reconstructable ancestry before it is advertised.
-        self._materialize_timeline(
-            scope, parent_timeline, target_hash=fork_hash, visited=set(),
-        )
-        manifest = self._manifest(scope, new_timeline_id)
-        manifest.update({
-            "parent_timeline_id": parent_timeline,
-            "forked_from_event_hash": fork_hash,
-            "native_save_sha256": native_save_sha256,
-        })
-        _atomic_json(path / "manifest.json", manifest)
-        self._update_catalog(scope, new_timeline_id, manifest)
-        self._git_commit(scope.match_id, f"Fork timeline {new_timeline_id}")
-        return manifest
+        if parent_timeline == new_timeline_id:
+            raise JournalError("journal_timeline_cycle")
+        path = self.perspective_root(scope, new_timeline_id)
+        # Fork creation changes the ancestry lock graph. Serialize it with
+        # the existing root/backup lock so conflicting fork requests cannot
+        # acquire parent/child locks in opposite orders. Ordinary appends and
+        # replay remain shared at the root and independent across timelines.
+        with self._locked(self.root), self._locked(path):
+            existing = (self._validated_manifest(scope, new_timeline_id)
+                        if (path / "manifest.json").exists() else None)
+            if existing is not None and (
+                    existing.get("parent_timeline_id") != parent_timeline
+                    or existing.get("native_save_sha256") != native_save_sha256
+                    or (from_event_hash and existing.get("forked_from_event_hash") != from_event_hash)):
+                raise JournalError("timeline_already_exists")
+            with self._verified_history(scope, parent_timeline,
+                                        target_hash=from_event_hash or None,
+                                        forbidden_timeline=new_timeline_id,
+                                        root_locked=True) as history:
+                fork_hash = history[-1]["head_hash"]
+                # Validate the actual bytes, not only a cached prefix index.
+                for segment in history:
+                    for entry in segment["entries"][:segment["count"]]:
+                        self._read_indexed_event(scope, segment, entry)
+                if existing is not None:
+                    if (existing.get("parent_timeline_id") == parent_timeline
+                            and existing.get("forked_from_event_hash") == fork_hash
+                            and existing.get("native_save_sha256") == native_save_sha256):
+                        return existing
+                    raise JournalError("timeline_already_exists")
+                manifest = self._manifest(scope, new_timeline_id)
+                manifest.update({
+                    "parent_timeline_id": parent_timeline,
+                    "forked_from_event_hash": fork_hash,
+                    "native_save_sha256": native_save_sha256,
+                })
+                _atomic_json(path / "manifest.json", manifest)
+            self._update_catalog(scope, new_timeline_id, manifest)
+            self._git_commit(scope.match_id, f"Fork timeline {new_timeline_id}")
+            return manifest
 
     def verify(self, scope: MemoryScope, timeline_id: str = "") -> dict[str, Any]:
-        path = self.perspective_root(scope, timeline_id)
+        """Verify the active chain and every inherited prefix under journal locks."""
+        timeline = self.timeline_id(scope, timeline_id)
+        count = inherited = 0
         previous = "0" * 64
-        count = 0
-        errors: list[str] = []
-        for event_path in sorted((path / "events").glob("*.json")) if (path / "events").is_dir() else []:
-            event = self._load(event_path, None)
-            if not isinstance(event, dict):
-                errors.append(f"invalid_json:{event_path.name}")
-                continue
-            claimed = str(event.pop("event_hash", ""))
-            actual = hashlib.sha256(previous.encode("ascii") + _canonical(event)).hexdigest()
-            event["event_hash"] = claimed
-            if event.get("previous_hash") != previous or claimed != actual:
-                errors.append(f"hash_chain:{event_path.name}")
-                break
-            previous = claimed
-            count += 1
-        manifest = self._manifest(scope, timeline_id)
-        if previous != manifest.get("head_hash") or count != int(manifest.get("sequence") or 0):
-            errors.append("manifest_head_mismatch")
-        return {"ok": not errors, "events": count, "head_hash": previous, "errors": errors}
+        try:
+            with self._verified_history(scope, timeline) as history:
+                for segment in history:
+                    for entry in segment["entries"][:segment["count"]]:
+                        self._read_indexed_event(scope, segment, entry)
+                    if segment["timeline_id"] != timeline:
+                        inherited += segment["count"]
+                own = history[-1]
+                count, previous = own["count"], own["head_hash"]
+                directory = self.perspective_root(scope, timeline) / "events"
+                files = list(directory.glob("*.json")) if directory.is_dir() else []
+                if count != own["manifest"]["sequence"] or count != len(files):
+                    raise JournalError("manifest_head_mismatch")
+            return {"ok": True, "events": count, "inherited_events": inherited,
+                    "head_hash": previous, "errors": []}
+        except JournalError as exc:
+            return {"ok": False, "events": count, "inherited_events": inherited,
+                    "head_hash": previous, "errors": [str(exc)]}
 
     def evidence_event(self, scope: MemoryScope, event_id: str) -> dict[str, Any]:
         """Resolve evidence only from the verified active perspective timeline."""
         if not re.fullmatch(r"journal-[0-9a-f]{32}", event_id):
             raise JournalError("evidence_event_scope_mismatch")
         timeline = self.timeline_id(scope)
-        cutoff = None
-        visited: set[str] = set()
-        with self._locked(self.root, shared=True):
-            while timeline:
-                if timeline in visited or len(visited) >= 64:
-                    raise JournalError("journal_timeline_cycle_or_depth")
-                visited.add(timeline)
-                path = self.perspective_root(scope, timeline)
-                with self._locked(path):
-                    manifest = self._recover_suffix_locked(scope, timeline, path)
-                    maximum = int(manifest["sequence"])
-                    if cutoff is not None:
-                        maximum = 0
-                        if cutoff != "0" * 64:
-                            for filename in sorted((path / "events").glob("*.json")):
-                                item = self._load(filename, {})
-                                if item.get("event_hash") == cutoff:
-                                    maximum = item["sequence"]
-                                    break
-                            else:
-                                raise JournalError("invalid_journal_fork_hash")
-                    matches = list((path / "events").glob(f"*-{event_id}.json"))
-                    if len(matches) == 1:
-                        event = self._load(matches[0], {})
-                        if event.get("event_id") == event_id and event["sequence"] <= maximum:
-                            return event
-                    elif len(matches) > 1:
-                        raise JournalError("evidence_event_scope_mismatch")
-                    parent = manifest.get("parent_timeline_id")
-                    cutoff = manifest.get("forked_from_event_hash")
-                    if parent and (not isinstance(cutoff, str) or not re.fullmatch(r"[0-9a-f]{64}", cutoff)):
-                        raise JournalError("invalid_journal_fork_hash")
-                    timeline = _safe_identity(str(parent), "parent_timeline_id") if parent else ""
+        with self._verified_history(scope, timeline, recover_active=True) as history:
+            for segment in history:
+                for entry in segment["entries"][:segment["count"]]:
+                    if entry["event_id"] == event_id:
+                        return self._read_indexed_event(scope, segment, entry)
         raise JournalError("evidence_event_scope_mismatch")
+
+    def effective_head(self, scope: MemoryScope, *, timeline_id: str = "") -> dict[str, Any]:
+        """Capture a stable endpoint for pagination through inherited history."""
+        timeline = self.timeline_id(scope, timeline_id)
+        with self._verified_history(scope, timeline, recover_active=True) as history:
+            last = next((segment["entries"][segment["count"] - 1]
+                         for segment in reversed(history) if segment["count"]), None)
+            return {"timeline_id": timeline,
+                    "event_id": last["event_id"] if last else None,
+                    "event_hash": last["event_hash"] if last else "0" * 64,
+                    "events": sum(segment["count"] for segment in history)}
 
     def events_after(
         self, scope: MemoryScope, event_id: str | None = None, *,
         timeline_id: str = "", limit: int = 100,
+        through_event_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Read canonical events after one projector watermark in journal order."""
-        path = self.perspective_root(scope, timeline_id) / "events"
+        """Read verified effective history, preserving original ancestor IDs.
+
+        The persisted event-ID cursor may lie in any inherited prefix. Only
+        returned payloads are parsed once a prefix's address index is verified.
+        """
+        timeline = self.timeline_id(scope, timeline_id)
+        for value in (event_id, through_event_id):
+            if value is not None and not re.fullmatch(r"journal-[0-9a-f]{32}", value):
+                raise JournalError("journal_projection_cursor_not_found")
+        path = self.perspective_root(scope, timeline)
         rows: list[dict[str, Any]] = []
-        found = event_id is None
-        for event_path in sorted(path.glob("*.json")) if path.is_dir() else []:
-            event = self._load(event_path, None)
-            if not isinstance(event, dict):
-                continue
-            if not found:
-                found = event.get("event_id") == event_id
-                continue
-            event["created_unix"] = event.get("recorded_unix")
-            event["source"] = "campaign_journal"
-            rows.append(event)
-            if len(rows) >= min(max(int(limit), 1), 500):
-                break
-        if event_id is not None and not found:
-            raise JournalError("journal_projection_cursor_not_found")
+        with self._locked(self.root, shared=True), self._locked(path):
+            manifest = self._recover_suffix_locked(scope, timeline, path)
+            # This head has been validated or was written by this instance.
+            # An idle poll must not parse the entire campaign to find its tail.
+            if event_id is not None and event_id == manifest.get("last_event_id") \
+                    and (through_event_id is None or through_event_id == event_id):
+                return []
+            with self._verified_history(scope, timeline, locked_timeline=timeline) as history:
+                addresses = [(segment, entry) for segment in history
+                             for entry in segment["entries"][:segment["count"]]]
+                positions = {entry["event_id"]: index for index, (_, entry) in enumerate(addresses)}
+                if event_id is not None and event_id not in positions:
+                    raise JournalError("journal_projection_cursor_not_found")
+                if through_event_id is not None and through_event_id not in positions:
+                    raise JournalError("journal_projection_boundary_not_found")
+                start = positions[event_id] + 1 if event_id is not None else 0
+                end = positions[through_event_id] + 1 if through_event_id is not None else len(addresses)
+                if start > end:
+                    raise JournalError("journal_projection_cursor_after_boundary")
+                for segment, entry in addresses[start:min(end, start + min(max(int(limit), 1), 500))]:
+                    event = self._read_indexed_event(scope, segment, entry)
+                    event["created_unix"] = event.get("recorded_unix")
+                    event["source"] = "campaign_journal"
+                    rows.append(event)
         return rows
 
     def latest_events(
@@ -642,9 +781,10 @@ class CampaignJournal:
 
     def replay(self, scope: MemoryScope, timeline_id: str = "", *, sections: Iterable[str] | None = None) -> dict[str, Any]:
         """Materialize a portable cache seed using only canonical journal files."""
-        path = self.perspective_root(scope, timeline_id)
+        timeline = self.timeline_id(scope, timeline_id)
+        path = self.perspective_root(scope, timeline)
         with self._locked(self.root, shared=True), self._locked(path):
-            return self._replay_locked(scope, timeline_id, sections=sections)
+            return self._replay_locked(scope, timeline, sections=sections)
 
     def _replay_locked(self, scope, timeline_id, *, sections=None):
         selected = frozenset(sections) if sections is not None else None
@@ -657,10 +797,8 @@ class CampaignJournal:
             cached = self._replay_cache.get(cache_key)
             if isinstance(cached, dict) \
                     and cached.get("manifest", {}).get("head_hash") == manifest.get("head_hash"):
+                self._replay_cache.move_to_end(cache_key)
                 return detached(cached)
-        verified = self.verify(scope, timeline_id)
-        if not verified["ok"]:
-            raise JournalError("journal_integrity_failed")
         state = self._materialize_timeline(
             scope, self.timeline_id(scope, timeline_id),
             target_hash=str(manifest.get("head_hash") or "0" * 64), visited=set(),
@@ -668,6 +806,9 @@ class CampaignJournal:
         state["manifest"] = manifest
         with self._cache_lock:
             self._replay_cache[cache_key] = state
+            self._replay_cache.move_to_end(cache_key)
+            while len(self._replay_cache) > MAX_REPLAY_CACHE_ENTRIES:
+                self._replay_cache.popitem(last=False)
         return detached(state)
 
     @staticmethod
@@ -686,37 +827,17 @@ class CampaignJournal:
         self, scope: MemoryScope, timeline_id: str, *, target_hash: str,
         visited: set[str],
     ) -> dict[str, Any]:
-        """Replay a timeline plus its immutable parent prefix to one event hash."""
-        if timeline_id in visited:
-            raise JournalError("journal_timeline_cycle")
-        visited.add(timeline_id)
-        manifest = self._manifest(scope, timeline_id)
-        parent = manifest.get("parent_timeline_id")
-        fork_hash = manifest.get("forked_from_event_hash")
-        if parent:
-            parent_id = _safe_identity(str(parent), "parent_timeline_id")
-            if not isinstance(fork_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", fork_hash):
-                raise JournalError("invalid_journal_fork_hash")
-            state = self._materialize_timeline(
-                scope, parent_id, target_hash=fork_hash, visited=visited,
-            )
-        else:
-            state = self._empty_state()
-        if target_hash == "0" * 64:
-            visited.remove(timeline_id)
-            return state
-        path = self.perspective_root(scope, timeline_id)
-        found = False
-        for event_path in sorted((path / "events").glob("*.json")):
-            event = self._load(event_path, {})
-            if isinstance(event, dict):
-                self._apply_event(state, event)
-                if event.get("event_hash") == target_hash:
-                    found = True
-                    break
-        visited.remove(timeline_id)
-        if not found:
-            raise JournalError("journal_timeline_target_not_found")
+        """Replay only verified ancestor prefixes and the requested child head.
+
+        The caller holds the active timeline lock. Ancestors are locked in the
+        same child-to-parent order and discarded future suffixes are irrelevant.
+        """
+        state = self._empty_state()
+        with self._verified_history(scope, timeline_id, target_hash=target_hash,
+                                    locked_timeline=timeline_id) as history:
+            for segment in history:
+                for entry in segment["entries"][:segment["count"]]:
+                    self._apply_event(state, self._read_indexed_event(scope, segment, entry))
         return state
 
     @staticmethod

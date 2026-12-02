@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import smacx_mcp
 
+NATIVE_BINDING = {"choice_binding_id": "fixture-native-binding", "choice_binding_turn": 4,
+                  "choice_entity_bindings": {"units": {"7": 19}, "bases": {}}}
+
 
 def snapshot(phase: str, revision: str = "r1", ready: list[dict] | None = None) -> dict:
     return {
@@ -61,11 +64,12 @@ def main() -> int:
                     return {"ok": True, "items": [], "next_cursor": None}
                 return {"ok": True, "items": [{
                     "id": 7, "own_unit_ref": "own-unit-19", "owned": True,
+                    "native_identity_handle": 19,
                 }],
                         "next_cursor": None}
             return {
                 "ok": True, "match_id": "match-test", "session_id": "session-test",
-                "revision": "r1", "unit_name": "Scout Patrol", "ready": False,
+                "revision": "r1", **NATIVE_BINDING, "unit_name": "Scout Patrol", "ready": False,
                 "reason": "unit_not_ready", "roles": {"artifact": False},
                 "movement_budget": {"movement_points": 3, "movement_scale": 3,
                                     "moves_remaining": 0},
@@ -149,7 +153,7 @@ def main() -> int:
             calls.append((operation, arguments))
             return snapshot("turn", ready=[]) if operation == "semantic_snapshot" else {
                 "ok": True, "match_id": "match-test", "session_id": "session-test",
-                "revision": "r1", "choices": [{"command": "end_turn"}],
+                "revision": "r1", **NATIVE_BINDING, "choices": [{"command": "end_turn"}],
             }
         smacx_mcp._call = no_ready_call
         management = smacx_mcp.smac_decision()
@@ -190,7 +194,7 @@ def main() -> int:
         smacx_mcp._call = lambda operation, **arguments: (
             snapshot("interaction") if operation == "semantic_snapshot" else {
                 "ok": True, "match_id": "match-test", "session_id": "session-test",
-                "revision": "r1", "choices": [{"command": "acknowledge_popup"}],
+                "revision": "r1", **NATIVE_BINDING, "choices": [{"command": "acknowledge_popup"}],
             }
         )
         frame = smacx_mcp.smac_decision()

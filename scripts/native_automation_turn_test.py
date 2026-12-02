@@ -24,6 +24,7 @@ def command(source: dict[str, Any], name: str, **arguments: object) -> dict[str,
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -132,7 +133,7 @@ def main() -> int:
                     assignment_choices, assignment_command, unit_id=automated_id,
                 )
                 emit("native_aircraft_resolution", {"units": units, "stale_guard": stale})
-                if stale.get("error", {}).get("code") != "stale_state":
+                if stale.get("error", {}).get("code") != "consumed_choice_binding":
                     return 4
                 emit("pass", {
                     "automation_kind": automation_kind,
@@ -181,7 +182,7 @@ def main() -> int:
                 stale_arguments["automation_mode"] = "full"
             stale = command(assignment_choices, assignment_command, **stale_arguments)
             emit("stale_guard", stale)
-            if stale.get("error", {}).get("code") != "stale_state":
+            if stale.get("error", {}).get("code") != "consumed_choice_binding":
                 return 7
             emit("pass", {
                 "automation_persisted_across_turn": True,

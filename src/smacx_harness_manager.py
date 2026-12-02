@@ -27,6 +27,7 @@ from smacx_turn_wait import progress_foreign_turn_wait
 
 
 HERMES_IMAGE = "smacx-agent-harness:dev"
+RUNTIME_DEFERRAL_FILE = "/opt/data/runtime-deferral.json"
 RESOURCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$")
 
 
@@ -520,7 +521,8 @@ class HarnessManager:
         return self.start_run(str(run["run_id"]), runtime=runtime)
 
     def _container_config(self, run: Mapping[str, Any], runtime: Mapping[str, Any],
-                          prompt: str, *, episode_mode: str = "gameplay") -> dict[str, Any]:
+                          prompt: str, *, episode_mode: str = "gameplay",
+                          invocation_id: str = "") -> dict[str, Any]:
         policy = run["restart_policy"]
         profile = self.control.get_harness_profile(str(run["harness_profile_id"]))
         runtime_metadata = runtime.get("metadata") if isinstance(runtime.get("metadata"), Mapping) else {}
@@ -562,6 +564,8 @@ class HarnessManager:
                 f"SMACX_AGENT_ID={run['agent_id']}",
                 f"SMACX_HARNESS_PROFILE_ID={run['harness_profile_id']}",
                 f"SMACX_HARNESS_RUN_ID={run['run_id']}",
+                f"SMACX_HARNESS_INVOCATION_ID={invocation_id}",
+                f"SMACX_RUNTIME_DEFERRAL_FILE={RUNTIME_DEFERRAL_FILE}",
                 f"SMACX_AGENT_SESSION_ID={run.get('native_session_id') or ''}",
                 f"SMACX_PERSPECTIVE_ID={runtime_metadata.get('perspective_id') or ''}",
                 f"SMACX_CONTEXT_LENGTH={runtime_metadata.get('context_length') or 65536}",
@@ -595,6 +599,18 @@ class HarnessManager:
 
     def start_run(self, run_id: str, *,
                   runtime: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        # Serialize the check and actual container launch with checkpoint,
+        # parking and recovery. A portal check before an HTTP request cannot
+        # protect a delayed start after maintenance captures its boundary.
+        with self.worker_manager._lifecycle_lock:
+            run = self.control.get_harness_run(run_id)
+            match = self.control.get_match(str(run["match_id"]))
+            if (match.get("metadata") or {}).get("maintenance_operation_in_progress"):
+                raise HarnessManagerError("match_maintenance_in_progress")
+            return self._start_run_locked(run_id, runtime=runtime)
+
+    def _start_run_locked(self, run_id: str, *,
+                          runtime: Mapping[str, Any] | None = None) -> dict[str, Any]:
         run = self.control.get_harness_run(run_id)
         if run["desired_status"] != "running":
             raise HarnessManagerError("harness_run_stop_requested")
@@ -627,6 +643,7 @@ class HarnessManager:
         self._cancel_sovereign_after_process_stop(run, "provider_episode_restart")
         progress = self.worker_manager.semantic_progress(str(run["instance_id"]))
         episode_mode = self._episode_mode(run, progress)
+        invocation_id = uuid.uuid4().hex
         if first_invocation:
             prompt = run["initial_prompt"]
         elif episode_mode == "communication":
@@ -643,6 +660,7 @@ class HarnessManager:
             run_id, status="starting", container_name=container_name,
             metadata_update={
                 "invocation_count": invocation_count + 1,
+                "runtime_invocation_id": invocation_id,
                 "attempt_started_progress": progress,
                 "attempt_started_unix": time.time(),
                 "episode_mode": episode_mode,
@@ -653,6 +671,7 @@ class HarnessManager:
         identifier = self.docker.create_container(
             container_name, self._container_config(
                 run, runtime, str(prompt), episode_mode=episode_mode,
+                invocation_id=invocation_id,
             ),
         )
         try:
@@ -706,6 +725,27 @@ class HarnessManager:
             except DockerNotFound:
                 pass
         return {"ok": True, "run": run, "observed": observed}
+
+    def _clean_exit_defer_reason(self, run: Mapping[str, Any]) -> str | None:
+        """Read the bounded host outcome, never classify provider log text."""
+        metadata = run.get("metadata") or {}
+        invocation_id = metadata.get("runtime_invocation_id")
+        container_name = run.get("container_name")
+        if not invocation_id or not container_name:
+            return None
+        try:
+            payload = json.loads(self.docker.read_container_file(
+                str(container_name), RUNTIME_DEFERRAL_FILE, max_bytes=4096,
+            ))
+        except (DockerError, UnicodeError, ValueError):
+            return None
+        if not isinstance(payload, dict) \
+                or payload.get("schema") != "smacx.runtime-deferral.v1" \
+                or payload.get("run_id") != run["run_id"] \
+                or payload.get("invocation_id") != invocation_id:
+            return None
+        reason = payload.get("reason")
+        return reason if reason in {"compression_lock_contended", "compression_transient_block"} else None
 
     def activity(self, match_id: str, agent_id: str, cursor: str = '') -> dict[str, Any]:
         """Read only the selected seat's activity via an owned, isolated helper."""
@@ -1196,6 +1236,39 @@ print(json.dumps(result,separators=(',',':')))
                 advanced = comparable and any(
                     started.get(field) != progress.get(field) for field in marker_fields
                 )
+                defer_reason = self._clean_exit_defer_reason(run)
+                if defer_reason and policy.get("restart_on_clean_exit") is True \
+                        and progress.get("final_score_completed") is not True:
+                    now = time.time()
+                    invocation_id = metadata.get("runtime_invocation_id")
+                    first_observation = metadata.get("runtime_defer_invocation") != invocation_id
+                    defer_count = int(metadata.get("runtime_defer_count") or 0)
+                    retry_after = float(metadata.get("runtime_defer_until_unix") or 0)
+                    if first_observation:
+                        defer_count = (0 if advanced else defer_count) + 1
+                        retry_after = now + 60.0
+                    defer_limit = min(max(int(policy.get("restart_limit", 5)), 1), 20)
+                    defer_metadata = {
+                        "runtime_defer_reason": defer_reason,
+                        "runtime_defer_invocation": invocation_id,
+                        "runtime_defer_count": defer_count,
+                        "runtime_defer_until_unix": retry_after,
+                        "runtime_defer_exhausted": defer_count > defer_limit,
+                    }
+                    self.control.update_harness_run(str(run["run_id"]),
+                        status="restarting", heartbeat=True, metadata_update=defer_metadata)
+                    if defer_count <= defer_limit:
+                        if now < retry_after:
+                            continue
+                        self._journal_run_event(run, "agent.episode_ended", {
+                            "run_id": run["run_id"], "outcome": "runtime_deferred",
+                            "reason": defer_reason, "exit_code": 0,
+                        }, commit_reason="Defer autonomous episode")
+                        self.start_run(str(run["run_id"]))
+                        continued += 1
+                        continue
+                    # Repeated deferrals must not disable the existing bounded
+                    # no-progress circuit. Genuine progress resets this budget.
                 no_progress = int(metadata.get("consecutive_clean_yields_without_progress") or 0)
                 no_progress = 0 if advanced or not comparable else no_progress + 1
                 continuation_count = int(metadata.get("continuation_count") or 0) + 1
@@ -1215,6 +1288,8 @@ print(json.dumps(result,separators=(',',':')))
                     # episode's window to its newly started successor.
                     # Non-advancing yields retain both stall protections.
                     yield_metadata.update(
+                        runtime_defer_count=0,
+                        runtime_defer_exhausted=False,
                         semantic_progress_unix=time.time(),
                         semantic_fingerprint=progress.get("meaningful_fingerprint"),
                         semantic_baseline_pending=True,

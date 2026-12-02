@@ -40,10 +40,11 @@ public sealed class NetworkAccessTests
     public void AccountRevocationCancelsExistingGenerationButNotFutureConnections()
     {
         var registry = new AccountConnectionRegistry();
-        var first = registry.Token("player-one");
-        registry.Revoke("player-one");
+        var first = registry.Token("player-one", "old-stamp");
+        registry.Revoke("player-one", "new-stamp");
         Assert.True(first.IsCancellationRequested);
-        Assert.False(registry.Token("player-one").IsCancellationRequested);
+        Assert.True(registry.Token("player-one", "old-stamp").IsCancellationRequested);
+        Assert.False(registry.Token("player-one", "new-stamp").IsCancellationRequested);
     }
 
     [Fact]

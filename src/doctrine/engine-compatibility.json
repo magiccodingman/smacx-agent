@@ -1,5 +1,5 @@
 {
-  "engine_source_sha256": "22c3175d6cfaed24aeaeeee31613e6d7766a252484527be01189345a32a01107",
+  "engine_source_sha256": "a99070e93ae3d2c4b91392a31f2342b11d4bad2f3279e9b158c7d27d13d670de",
   "profile": "thinker-smacx-doctrine.v1",
   "scope": "reviewed bridge source plus compatible public alpha rules; unsupported gameplay INI overrides fail closed"
 }

@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 from semantic_playthrough import handle_interaction
 
@@ -20,7 +21,8 @@ def command(source: dict[str, Any], command_name: str, **arguments: object) -> d
     return bridge_request(
         "semantic_command", timeout=10, command=command_name,
         match_id=source["match_id"], session_id=source["session_id"],
-        expected_revision=source["revision"], **arguments,
+        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], **arguments,
     )
 
 
@@ -85,6 +87,10 @@ def main() -> int:
     if refused.get("error", {}).get("code") != "defiance_confirmation_required":
         emit("failure", {"stage": "defiance_gate", "result": refused})
         return 6
+    # Independent probe: require unchanged entities and consent terms.
+    council = same_catalog_state(
+        council, bridge_request("semantic_choices", kind="interaction"),
+    )
     accepted = command(
         council, "respond_to_supreme_leader", response="defy", confirm_defiance=1,
     )

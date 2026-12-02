@@ -24,7 +24,7 @@ from smacx_generation import (
     direct_reasoning_parameters, normalize_generation_settings, openai_extra_body,
 )
 from smacx_journal import CampaignJournal
-from smacx_store import MemoryScope, SmacxStore
+from smacx_store import MemoryScope, SmacxStore, ScopeViolation
 
 
 PROJECTOR_NAME = "graphiti-v1"
@@ -503,10 +503,22 @@ class GraphitiCoreSink:
             await driver.client.select_graph(group_id).delete()
 
     async def search(self, group_id: str, query: str, limit: int) -> list[dict[str, Any]]:
+        base_driver = self._client.driver
+        if group_id not in await base_driver.client.list_graphs():
+            return []
+        # Graphiti's group filter applies inside the selected Falkor database.
+        # The shared client may still point to the root or the last projected scope.
+        driver = base_driver.clone(database=group_id)
+        if driver is not base_driver:
+            # A read must not schedule index creation for a graph being retired.
+            init_task = getattr(driver, "_init_task", None)
+            if init_task is not None:
+                init_task.cancel()
         purpose_token = _EMBEDDING_PURPOSE.set("graphiti_recall")
         try:
             edges = await self._client.search(
                 query=query, group_ids=[group_id], num_results=min(max(limit, 1), 20),
+                driver=driver,
             )
         finally:
             _EMBEDDING_PURPOSE.reset(purpose_token)
@@ -567,8 +579,10 @@ class GraphitiProjector:
             }
         return event_type.startswith("lifecycle.") and int(event.get("importance") or 0) >= 70
 
-    def episode_for_event(self, scope: MemoryScope, event: Mapping[str, Any]) -> GraphEpisode:
-        namespace = self.store.graph_namespace(scope)
+    def episode_for_event(self, scope: MemoryScope, event: Mapping[str, Any], *,
+                          timeline_id: str | None = None) -> GraphEpisode:
+        timeline = timeline_id or self.store.active_timeline_id(scope)
+        namespace = self.store.graph_namespace(scope, timeline_id=timeline)
         event_id = str(event["event_id"])
         stable_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{namespace}:{event_id}"))
         observed_unix = float(event.get("observed_unix") or event.get("created_unix"))
@@ -588,7 +602,7 @@ class GraphitiProjector:
                 "match_id": scope.match_id,
                 "agent_id": scope.agent_id,
                 "perspective_id": scope.perspective_id,
-                "timeline_id": self.store.active_timeline_id(scope),
+                "timeline_id": timeline,
             },
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return GraphEpisode(
@@ -601,101 +615,199 @@ class GraphitiProjector:
             custom_extraction_instructions=EXTRACTION_INSTRUCTIONS,
         )
 
-    async def run_once(self, scope: MemoryScope, *, limit: int = 50) -> dict[str, Any]:
-        cursor = self.store.projection_cursor(scope, self.projector_name)
-        events = self.journal.events_after(
-            scope, cursor.get("last_event_id"), limit=limit,
-        )
-        from smacx_world_store import WorldStore
-        committed_cursor = WorldStore(self.store).committed_cursor(scope, self.store.active_timeline_id(scope))
-        projected = 0
-        skipped = 0
-        for event in events:
-            if not WorldStore.event_visible(event, committed_cursor):
-                break
-            if not self.should_project(event):
-                self.store.advance_projection_cursor(
-                    scope, self.projector_name, event, status="ready", last_error=None,
-                )
-                skipped += 1
-                continue
-            episode = self.episode_for_event(scope, event)
-            try:
-                await self.sink.add_episode(episode)
-            except Exception as exc:
-                cursor = self.store.advance_projection_cursor(
-                    scope,
-                    self.projector_name,
-                    None,
-                    status="error",
-                    last_error=f"{type(exc).__name__}: {exc}"[:2000],
-                )
-                return {
-                    "ok": False,
-                    "error": "graphiti_projection_failed",
-                    "projected": projected,
-                    "skipped": skipped,
-                    "failed_event_id": event["event_id"],
-                    "cursor": cursor,
-                    "journal_authoritative": True,
-                    "sqlite_role": "projection_cursor_cache",
-                }
-            self.store.advance_projection_cursor(
-                scope, self.projector_name, event, status="ready", last_error=None,
-            )
-            projected += 1
+    def _generation_changed(self, scope: MemoryScope, timeline: str) -> bool:
+        # Recovery creates a fresh unique timeline ID for every generation.
+        return self.store.active_timeline_id(scope) != timeline
+
+    def _result(self, scope: MemoryScope, timeline: str, *, status: str,
+                projected: int = 0, skipped: int = 0, remaining: bool = False,
+                **details: Any) -> dict[str, Any]:
         return {
-            "ok": True,
-            "projected": projected,
-            "skipped": skipped,
-            "remaining_hint": len(events) == min(max(limit, 1), 500),
-            "cursor": self.store.projection_cursor(scope, self.projector_name),
-            "namespace": self.store.graph_namespace(scope),
-            "journal_authoritative": True,
-            "sqlite_role": "projection_cursor_cache",
+            "ok": status in {"complete", "progress", "blocked"},
+            "status": status, "complete": status == "complete",
+            "blocked": status == "blocked", "projected": projected, "skipped": skipped,
+            "processed": projected + skipped, "remaining_hint": remaining,
+            "cursor": self.store.projection_cursor(
+                scope, self.projector_name, timeline_id=timeline),
+            "namespace": self.store.graph_namespace(scope, timeline_id=timeline),
+            "timeline_id": timeline, "journal_authoritative": True,
+            "sqlite_role": "projection_cursor_cache", **details,
         }
 
-    async def rebuild(self, scope: MemoryScope, *, limit: int = 50) -> dict[str, Any]:
-        namespace = self.store.graph_namespace(scope)
-        await self.sink.clear_group(namespace)
-        self.store.reset_projection_cursor(scope, self.projector_name)
-        projected = 0
-        skipped = 0
-        while True:
-            result = await self.run_once(scope, limit=limit)
-            projected += int(result.get("projected", 0))
-            skipped += int(result.get("skipped", 0))
-            if not result.get("ok"):
-                return {
-                    **result,
-                    "projected": projected,
-                    "skipped": skipped,
-                    "rebuild": True,
-                }
-            if not result.get("remaining_hint"):
-                return {
-                    **result,
-                    "projected": projected,
-                    "skipped": skipped,
-                    "rebuild": True,
-                }
+    async def run_once(self, scope: MemoryScope, *, limit: int = 50,
+                       timeline_id: str | None = None,
+                       through_event_id: str | None = None,
+                       committed_cursor: int | None = None) -> dict[str, Any]:
+        timeline = timeline_id or self.store.active_timeline_id(scope)
+        if self._generation_changed(scope, timeline):
+            return self._result(scope, timeline, status="superseded",
+                                error="graphiti_timeline_changed")
+        cursor = self.store.projection_cursor(scope, self.projector_name, timeline_id=timeline)
+        if cursor.get("status") == "rebuild_required":
+            # A destructive graph clear may have succeeded remotely even if
+            # its await failed. Only an explicit successful rebuild may trust
+            # or replace this cursor; ordinary polling must not skip history.
+            return self._result(scope, timeline, status="error", remaining=True,
+                                error="graphiti_rebuild_required")
+        events = self.journal.events_after(
+            scope, cursor.get("last_event_id"), timeline_id=timeline, limit=limit,
+            through_event_id=through_event_id,
+        )
+        from smacx_world_store import WorldStore
+        if committed_cursor is None:
+            committed_cursor = WorldStore(self.store).committed_cursor(scope, timeline)
+        projected = skipped = 0
+        for event in events:
+            if self._generation_changed(scope, timeline):
+                return self._result(scope, timeline, status="superseded", projected=projected,
+                                    skipped=skipped, error="graphiti_timeline_changed")
+            if not WorldStore.event_visible(event, committed_cursor):
+                return self._result(scope, timeline, status="blocked", projected=projected,
+                                    skipped=skipped, remaining=True,
+                                    blocked_event_id=event["event_id"],
+                                    committed_observation_cursor=committed_cursor)
+            project = self.should_project(event)
+            if project:
+                episode = self.episode_for_event(scope, event, timeline_id=timeline)
+                try:
+                    await self.sink.add_episode(episode)
+                except Exception as exc:
+                    # A late failure belongs to the captured generation too.
+                    if self._generation_changed(scope, timeline):
+                        return self._result(scope, timeline, status="superseded", projected=projected,
+                                            skipped=skipped, error="graphiti_timeline_changed")
+                    try:
+                        self.store.advance_projection_cursor(
+                            scope, self.projector_name, None, status="error",
+                            last_error=f"{type(exc).__name__}: {exc}"[:2000],
+                            expected_timeline_id=timeline)
+                    except ScopeViolation as changed:
+                        if str(changed) != "projection_timeline_changed":
+                            raise
+                        return self._result(scope, timeline, status="superseded", projected=projected,
+                                            skipped=skipped, error="graphiti_timeline_changed")
+                    return self._result(scope, timeline, status="error", projected=projected,
+                                        skipped=skipped, error="graphiti_projection_failed",
+                                        failed_event_id=event["event_id"])
+            try:
+                # BEGIN IMMEDIATE fences this check/write against the same
+                # transaction that activates a restored timeline. The original
+                # event may come from a verified ancestor; never relabel it.
+                self.store.advance_projection_cursor(
+                    scope, self.projector_name, event, status="ready", last_error=None,
+                    expected_timeline_id=timeline)
+            except ScopeViolation as changed:
+                if str(changed) != "projection_timeline_changed":
+                    raise
+                return self._result(scope, timeline, status="superseded", projected=projected,
+                                    skipped=skipped, error="graphiti_timeline_changed")
+            projected += int(project)
+            skipped += int(not project)
+        if self._generation_changed(scope, timeline):
+            return self._result(scope, timeline, status="superseded", projected=projected,
+                                skipped=skipped, error="graphiti_timeline_changed")
+        remaining = (len(events) == min(max(limit, 1), 500)
+                     and (through_event_id is None or events[-1]["event_id"] != through_event_id))
+        return self._result(scope, timeline, status="progress" if remaining else "complete",
+                            projected=projected, skipped=skipped, remaining=remaining)
+
+    async def rebuild(self, scope: MemoryScope, *, limit: int = 50,
+                      timeout_seconds: float = 900.0,
+                      timeline_id: str | None = None) -> dict[str, Any]:
+        """Build one captured generation and endpoint, with explicit barriers.
+
+        A blocked rebuild is resumable work, never successful completion. The
+        caller may queue a later retry after world publication catches up.
+        """
+        timeline = timeline_id or self.store.active_timeline_id(scope)
+        namespace = self.store.graph_namespace(scope, timeline_id=timeline)
+        projected = skipped = 0
+        if self._generation_changed(scope, timeline):
+            return {**self._result(scope, timeline, status="superseded",
+                                  error="graphiti_timeline_changed"), "rebuild": True}
+        try:
+            # The timeout also covers clear/extract awaits when this projector
+            # is used outside the worker. Cancellation still propagates.
+            async with asyncio.timeout(max(0.0, float(timeout_seconds))):
+                await asyncio.sleep(0)
+                boundary = self.journal.effective_head(scope, timeline_id=timeline)
+                from smacx_world_store import WorldStore
+                committed = WorldStore(self.store).committed_cursor(scope, timeline)
+                if self._generation_changed(scope, timeline):
+                    return {**self._result(scope, timeline, status="superseded",
+                                          error="graphiti_timeline_changed"), "rebuild": True}
+                try:
+                    # Invalidate the old completion watermark durably before
+                    # an await that may delete the graph and then time out.
+                    self.store.advance_projection_cursor(
+                        scope, self.projector_name, None, status="rebuild_required",
+                        last_error="graphiti_group_clear_pending",
+                        expected_timeline_id=timeline)
+                except ScopeViolation as changed:
+                    if str(changed) != "projection_timeline_changed":
+                        raise
+                    return {**self._result(scope, timeline, status="superseded",
+                                          error="graphiti_timeline_changed"), "rebuild": True}
+                await self.sink.clear_group(namespace)
+                try:
+                    self.store.reset_projection_cursor(scope, self.projector_name,
+                                                       expected_timeline_id=timeline)
+                except ScopeViolation as changed:
+                    if str(changed) != "projection_timeline_changed":
+                        raise
+                    return {**self._result(scope, timeline, status="superseded",
+                                          error="graphiti_timeline_changed"), "rebuild": True}
+                if boundary["event_id"] is None:
+                    return {**self._result(scope, timeline, status="complete"), "rebuild": True}
+                while True:
+                    # Skipped-only batches must also yield to cancellation and
+                    # the worker heartbeat. A barrier returns to the scheduler.
+                    await asyncio.sleep(0)
+                    result = await self.run_once(
+                        scope, limit=limit, timeline_id=timeline,
+                        through_event_id=boundary["event_id"], committed_cursor=committed)
+                    batch_processed = int(result["processed"])
+                    projected += int(result["projected"])
+                    skipped += int(result["skipped"])
+                    result = {**result, "projected": projected, "skipped": skipped,
+                              "processed": projected + skipped, "rebuild": True,
+                              "through_event_id": boundary["event_id"]}
+                    if result["blocked"]:
+                        return {**result, "ok": False, "error": "graphiti_publication_blocked"}
+                    if not result["ok"] or result["complete"]:
+                        return result
+                    if not batch_processed:
+                        return {**result, "ok": False, "status": "error",
+                                "error": "graphiti_rebuild_no_progress"}
+        except asyncio.TimeoutError:
+            return {**self._result(scope, timeline, status="error", projected=projected,
+                                  skipped=skipped, error="graphiti_rebuild_timeout"), "rebuild": True}
 
     async def replace_timeline(
         self, scope: MemoryScope, *, retired_namespaces: list[str], limit: int = 50,
+        timeout_seconds: float = 900.0,
+        timeline_id: str | None = None,
     ) -> dict[str, Any]:
         """Build the active timeline before deleting inaccessible graph generations."""
-        result = await self.rebuild(scope, limit=limit)
-        if not result.get("ok"):
+        result = await self.rebuild(scope, limit=limit, timeout_seconds=timeout_seconds,
+                                    timeline_id=timeline_id)
+        if not result.get("ok") or not result.get("complete"):
             return result
-        current = self.store.graph_namespace(scope)
+        timeline = result["timeline_id"]
+        current = result["namespace"]
         cleared: list[str] = []
         for namespace in sorted(set(retired_namespaces)):
+            if self._generation_changed(scope, timeline):
+                return {**result, "ok": False, "status": "superseded", "complete": False,
+                        "error": "graphiti_timeline_changed", "retired_namespaces_cleared": cleared}
             if namespace == current or not re.fullmatch(r"smacx_[0-9a-f]{48}", namespace):
                 continue
             await self.sink.clear_group(namespace)
             cleared.append(namespace)
+        if self._generation_changed(scope, timeline):
+            return {**result, "ok": False, "status": "superseded", "complete": False,
+                    "error": "graphiti_timeline_changed", "retired_namespaces_cleared": cleared}
         return {**result, "retired_namespaces_cleared": cleared}
-
 
 async def _main_async(arguments: argparse.Namespace) -> int:
     store = SmacxStore(Path(arguments.database))

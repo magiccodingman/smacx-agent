@@ -1,3 +1,12 @@
+using System.Security.Claims;
+using Microsoft.AspNetCore.Components.Authorization;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.Options;
+using Smacx.Portal.Components.Account;
+using Smacx.Portal.Hubs;
+using Smacx.Portal.Services;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -872,6 +881,133 @@ public sealed class PortalFlowTests : IAsyncLifetime
         var control = scope.ServiceProvider.GetRequiredService<Smacx.Portal.Services.ControlPlaneClient>();
         await supervisor.EnsureAgentRunsAsync(db, control, match, CancellationToken.None);
         Assert.True(recompile);
+    }
+
+    [Theory]
+    [InlineData("demotion")]
+    [InlineData("forced_reset")]
+    [InlineData("completed_reset")]
+    [InlineData("deactivation")]
+    public async Task AccountChangesRevokeOldHttpHubAndCircuitSessions(string change)
+    {
+        var csrf = await GetDataAsync<CsrfTokenResponse>("api/auth/csrf");
+        var bootstrap = (await File.ReadAllTextAsync(Path.Combine(dataRoot, "secrets", "bootstrap-token"))).Trim();
+        await PostAsync<PortalSession>("api/auth/bootstrap",
+            new BootstrapRequest(bootstrap, "StrongP1", "StrongP1"), csrf.Token);
+        csrf = await GetDataAsync<CsrfTokenResponse>("api/auth/csrf");
+        string userId;
+        string oldStamp;
+        await using (var scope = factory!.Services.CreateAsyncScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = new ApplicationUser
+            {
+                UserName = "secondary", DisplayName = "Secondary", NormalizedDisplayName = "SECONDARY",
+                GameHandle = "Secondary", NormalizedGameHandle = "SECONDARY",
+                IsActive = true, EmailConfirmed = true,
+            };
+            Assert.True((await users.CreateAsync(user, "StrongP2")).Succeeded);
+            Assert.True((await users.AddToRolesAsync(user, ["Member", "Administrator"])).Succeeded);
+            userId = user.Id;
+            oldStamp = await users.GetSecurityStampAsync(user);
+        }
+        using var secondary = factory!.CreateClient(new WebApplicationFactoryClientOptions
+        { AllowAutoRedirect = false, HandleCookies = true });
+        var secondaryCsrf = (await secondary.GetFromJsonAsync<ApiResponse<CsrfTokenResponse>>("api/auth/csrf"))!.Data!.Token;
+        using var loginRequest = new HttpRequestMessage(HttpMethod.Post, "api/auth/login")
+        { Content = JsonContent.Create(new LoginRequest("secondary", "StrongP2")) };
+        loginRequest.Headers.Add("X-CSRF-TOKEN", secondaryCsrf);
+        using var login = await secondary.SendAsync(loginRequest);
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var originalCookie = login.Headers.GetValues("Set-Cookie")
+            .Single(value => value.StartsWith("smacx.fixture.session=", StringComparison.Ordinal)).Split(';')[0];
+        using var before = await secondary.GetAsync("api/admin/users");
+        Assert.Equal(HttpStatusCode.OK, before.StatusCode);
+
+        var options = factory.Services.GetRequiredService<IOptions<IdentityOptions>>();
+        var registry = factory.Services.GetRequiredService<AccountConnectionRegistry>();
+        var principal = new ClaimsPrincipal(new ClaimsIdentity([
+            new Claim(ClaimTypes.NameIdentifier, userId),
+            new Claim(ClaimTypes.Name, "secondary"),
+            new Claim(ClaimTypes.Role, "Administrator"),
+            new Claim(options.Value.ClaimsIdentity.SecurityStampClaimType, oldStamp),
+        ], IdentityConstants.ApplicationScheme));
+        var streamGeneration = registry.Token(principal);
+        await using var hubScope = factory.Services.CreateAsyncScope();
+        var hubContext = new RevocationHubContext(principal);
+        var hub = new LobbyHub(hubScope.ServiceProvider.GetRequiredService<ApplicationDbContext>(),
+            factory.Services.GetRequiredService<WaitingLobbyPresenceTracker>(), registry)
+        { Context = hubContext };
+        await hub.OnConnectedAsync();
+        using var circuit = new IdentityRevalidatingAuthenticationStateProvider(
+            factory.Services.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>(),
+            factory.Services.GetRequiredService<IServiceScopeFactory>(), options, registry);
+        circuit.SetAuthenticationState(Task.FromResult(new AuthenticationState(principal)));
+        Assert.True((await circuit.GetAuthenticationStateAsync()).User.Identity!.IsAuthenticated);
+
+        if (change == "demotion")
+        {
+            var changed = await PostAsync<AdminUserSummary>($"api/admin/users/{userId}/administrator",
+                new SetAdministratorRequest(false), csrf.Token);
+            Assert.True(changed.Payload.Ok, changed.Payload.Error?.Message);
+        }
+        else if (change == "deactivation")
+        {
+            var changed = await PostAsync<AdminUserSummary>($"api/admin/users/{userId}/active",
+                new SetAccountActiveRequest(false), csrf.Token);
+            Assert.True(changed.Payload.Ok, changed.Payload.Error?.Message);
+        }
+        else
+        {
+            var ticket = await PostAsync<PasswordResetTicket>(
+                $"api/admin/users/{userId}/password-reset", new { }, csrf.Token);
+            Assert.True(ticket.Payload.Ok, ticket.Payload.Error?.Message);
+            using var forced = await secondary.GetAsync("api/admin/users");
+            Assert.Equal(HttpStatusCode.Unauthorized, forced.StatusCode);
+            if (change == "completed_reset")
+            {
+                using var resetBrowser = factory.CreateClient(new WebApplicationFactoryClientOptions
+                { AllowAutoRedirect = false, HandleCookies = true });
+                var resetCsrf = (await resetBrowser.GetFromJsonAsync<ApiResponse<CsrfTokenResponse>>("api/auth/csrf"))!.Data!.Token;
+                using var request = new HttpRequestMessage(HttpMethod.Post, "api/auth/reset/complete")
+                { Content = JsonContent.Create(new CompletePasswordResetRequest(
+                    "secondary", ticket.Payload.Data!.Token, "StrongP3", "StrongP3")) };
+                request.Headers.Add("X-CSRF-TOKEN", resetCsrf);
+                using var completed = await resetBrowser.SendAsync(request);
+                Assert.Equal(HttpStatusCode.OK, completed.StatusCode);
+                Assert.True((await completed.Content.ReadFromJsonAsync<ApiResponse<PortalSession>>())!.Data!.Authenticated);
+            }
+        }
+        Assert.True(streamGeneration.IsCancellationRequested);
+        Assert.True(hubContext.Aborted);
+        Assert.False((await circuit.GetAuthenticationStateAsync()).User.Identity!.IsAuthenticated);
+        // Exercise the exact pre-change cookie again, even if an earlier 401
+        // already removed it from the original browser's cookie container.
+        using var oldCookieBrowser = factory.CreateClient(new WebApplicationFactoryClientOptions
+        { AllowAutoRedirect = false, HandleCookies = false });
+        oldCookieBrowser.DefaultRequestHeaders.Add("Cookie", originalCookie);
+        using var after = await oldCookieBrowser.GetAsync("api/admin/users");
+        Assert.Equal(HttpStatusCode.Unauthorized, after.StatusCode);
+        var lateContext = new RevocationHubContext(principal);
+        var lateHub = new LobbyHub(hubScope.ServiceProvider.GetRequiredService<ApplicationDbContext>(),
+            factory.Services.GetRequiredService<WaitingLobbyPresenceTracker>(), registry)
+        { Context = lateContext };
+        await lateHub.OnConnectedAsync();
+        Assert.True(lateContext.Aborted); // authentication/registration race
+        await hub.OnDisconnectedAsync(null);
+        await lateHub.OnDisconnectedAsync(null);
+    }
+
+    private sealed class RevocationHubContext(ClaimsPrincipal principal) : HubCallerContext
+    {
+        public bool Aborted { get; private set; }
+        public override string ConnectionId => "connection-" + principal.FindFirstValue(ClaimTypes.NameIdentifier);
+        public override string? UserIdentifier => principal.FindFirstValue(ClaimTypes.NameIdentifier);
+        public override ClaimsPrincipal? User => principal;
+        public override IDictionary<object, object?> Items { get; } = new Dictionary<object, object?>();
+        public override IFeatureCollection Features { get; } = new FeatureCollection();
+        public override CancellationToken ConnectionAborted => CancellationToken.None;
+        public override void Abort() => Aborted = true;
     }
 
     private async Task<T> GetDataAsync<T>(string path)

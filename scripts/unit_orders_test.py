@@ -26,6 +26,7 @@ def run_command(unit_id: int, command: str) -> dict:
         match_id=choices["match_id"],
         session_id=choices["session_id"],
         expected_revision=choices["revision"],
+        choice_binding_id=choices["choice_binding_id"],
     )
 
 

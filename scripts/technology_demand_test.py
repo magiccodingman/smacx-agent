@@ -19,7 +19,8 @@ def guarded(source: dict[str, Any], response: str) -> dict[str, Any]:
     return bridge_request(
         "semantic_command", timeout=10, command="respond_to_diplomatic_offer",
         match_id=source["match_id"], session_id=source["session_id"],
-        expected_revision=source["revision"], response=response,
+        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], response=response,
     )
 
 
@@ -113,9 +114,7 @@ def main() -> int:
         return 7
 
     stale = guarded(choices, "reject")
-    if stale.get("ok") or stale.get("error", {}).get("code") not in {
-        "stale_state", "wrong_choice_phase", "popup_transition_pending",
-    }:
+    if stale.get("ok") or stale.get("error", {}).get("code") not in {"consumed_choice_binding"}:
         emit("failure", {"stage": "stale_replay", "result": stale})
         return 8
 

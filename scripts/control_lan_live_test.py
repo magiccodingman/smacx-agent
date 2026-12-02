@@ -263,12 +263,17 @@ def main() -> int:
                         for worker in lan_workers}
         saved = api(opener, base_url, "POST", f"/api/v1/matches/{match_id}/checkpoint",
                     {"slot": save_slot}, csrf, 120)["checkpoint"]
-        save_path = f"/var/lib/smacx/game/saves/agent/{match_id}/{save_slot}.sav"
+        assert saved["verified"] is True and saved["slot"] == save_slot, saved
+        native_slot = saved["native_save_slot"]
+        save_path = f"/var/lib/smacx/game/saves/agent/{match_id}/{native_slot}.sav"
         save_bytes = int(docker(
             "exec", host_worker["container_name"], "stat", "-c", "%s", save_path,
         ))
-        if save_bytes < 1024:
-            raise AssertionError(f"native multiplayer save was unexpectedly small: {save_bytes}")
+        save_sha256 = docker(
+            "exec", host_worker["container_name"], "sha256sum", save_path,
+        ).split()[0]
+        assert save_bytes >= 1024 and save_bytes == saved["native_save_bytes"], saved
+        assert save_sha256 == saved["native_save_sha256"], saved
         api(opener, base_url, "POST", f"/api/v1/matches/{match_id}/park", {}, csrf, 180)
         original_factions = {
             seat["seat_index"]: seat["faction_id"] for seat in started["seats"]
@@ -279,7 +284,7 @@ def main() -> int:
                       {}, csrf, 900)
         assert len(resumed.get("native_semantic_identity_restore", ())) == 2, resumed
         assert resumed.get("memory_restore", {}).get("journal_forks"), resumed
-        if not resumed.get("ok") or resumed.get("resume_slot") != save_slot \
+        if not resumed.get("ok") or resumed.get("resume_slot") != native_slot \
                 or resumed.get("loaded_checkpoint", {}).get("turn") != saved.get("turn"):
             raise AssertionError(f"managed LAN checkpoint did not resume: {resumed}")
         resumed_factions = {
@@ -317,6 +322,7 @@ def main() -> int:
                 "native_host_campaign_save": True,
                 "human_actions": human_evidence,
                 "multiplayer_save_bytes": save_bytes,
+                "multiplayer_save_sha256": save_sha256,
                 "stock_multiplayer_lobby_reload": True,
                 "faction_seats_restored": True,
                 "journal_and_native_identity_restored": True,

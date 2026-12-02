@@ -7,6 +7,7 @@ import json
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 from semantic_playthrough import handle_interaction
 
@@ -20,7 +21,8 @@ def command(source: dict[str, Any], **arguments: object) -> dict[str, Any]:
     return bridge_request(
         "semantic_command", timeout=12,
         match_id=source["match_id"], session_id=source["session_id"],
-        expected_revision=source["revision"], **arguments,
+        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], **arguments,
     )
 
 
@@ -90,6 +92,10 @@ def main() -> int:
         emit("failure", {"stage": "confirmation_gate", "result": refused,
                          "status": still_there})
         return 6
+    # Independent probe: require unchanged entities and consent terms.
+    choices = same_catalog_state(
+        choices, bridge_request("semantic_choices", kind="unit_actions", unit_id=attacker_id),
+    )
     executed = command(
         choices, command="self_destruct_unit", unit_id=attacker_id,
         confirm_self_destruct=1,
@@ -104,7 +110,7 @@ def main() -> int:
         choices, command="self_destruct_unit", unit_id=attacker_id,
         confirm_self_destruct=1,
     )
-    if stale.get("ok") or stale.get("error", {}).get("code") != "stale_state":
+    if stale.get("ok") or stale.get("error", {}).get("code") != "consumed_choice_binding":
         emit("failure", {"stage": "stale_replay", "result": stale})
         return 8
     snapshot = bridge_request("semantic_snapshot").get("snapshot", {})

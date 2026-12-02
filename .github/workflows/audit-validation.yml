@@ -1,0 +1,105 @@
+name: Reliability audit validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - name: Install pinned test dependencies
+        run: python -m pip install 'mcp==2.0.0' 'httpx==0.28.1'
+      - name: Compile Python sources
+        run: python -m compileall -q src harness worker scripts control_center
+      - name: Run bounded regressions
+        run: python scripts/audit_validation.py
+      - name: Retain per-script results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: audit-contracts-${{ github.run_id }}
+          path: runtime/audit-validation/
+          retention-days: 14
+          if-no-files-found: warn
+
+  dotnet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          global-json-file: global.json
+      - name: Restore solution
+        run: dotnet restore Smacx.Agent.slnx
+      - name: Run portal and knowledge tests
+        run: dotnet test Smacx.Agent.slnx --no-restore --logger trx --results-directory runtime/dotnet-results
+      - name: Retain test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: audit-dotnet-${{ github.run_id }}
+          path: runtime/dotnet-results/
+          retention-days: 14
+          if-no-files-found: warn
+
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-i686-posix gcc-mingw-w64-i686-posix
+          python -m pip install 'cmake==3.31.10' 'ninja==1.13.2'
+      - name: Verify engine source fingerprint
+        id: engine
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import hashlib,json
+          from pathlib import Path
+          paths=sorted([*Path('bridge/src').glob('*.cpp'), *Path('bridge/src').glob('*.h')])
+          manifest=''.join(f'{p.name}:{hashlib.sha256(p.read_bytes()).hexdigest()}\n' for p in paths)
+          digest=hashlib.sha256(manifest.encode()).hexdigest()
+          print('SMACX_ENGINE_SOURCE_SHA256='+digest,flush=True)
+          registry=json.loads(Path('src/doctrine/engine-compatibility.json').read_text())
+          print('REGISTRY='+json.dumps(registry,sort_keys=True),flush=True)
+          assert registry['engine_source_sha256'] == digest, 'Update the reviewed engine registry fingerprint'
+          PY
+      - name: Build Windows bridge
+        run: |
+          cmake -S bridge -B runtime/native-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build runtime/native-build -j2
+      - name: Require reviewed engine fingerprint
+        if: always() && steps.engine.outcome == 'failure'
+        run: exit 1

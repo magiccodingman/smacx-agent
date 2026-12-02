@@ -20,6 +20,7 @@ import uuid
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from native_command_guard import catalog_guard, same_selected_unit
 
 def docker(*arguments: str, check: bool = True) -> str:
     completed = subprocess.run(
@@ -295,14 +296,44 @@ def force_native_identity_compaction(container_name: str) -> dict:
     )
     if disband is None:
         raise AssertionError(f"identity fixture cannot disband early row: {choices}")
+    same_selected_unit(doomed, choices)
     removed = bridge_operation(
         container_name, "semantic_command", command="disband_unit",
         unit_id=int(doomed["id"]), confirm_disband=1,
         match_id=choices["match_id"], session_id=choices["session_id"],
-        expected_revision=choices["revision"],
+        choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
     )
     if removed.get("ok") is not True:
         raise AssertionError(f"identity fixture disband failed: {removed}")
+    if removed.get("queued"):
+        # The native command opens DISBAND. Confirm that workflow before
+        # checking the actual VEH compaction used by this recovery fixture.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            snapshot = bridge_operation(container_name, "semantic_snapshot")["snapshot"]
+            if snapshot.get("interaction", {}).get("popup_label") in ("DISBAND", "DISBAND2"):
+                confirmation = bridge_operation(container_name, "semantic_choices", kind="interaction")
+                assert any(row.get("command") == "respond_to_unit_disband"
+                           and row.get("response") == "proceed"
+                           for row in confirmation.get("choices", [])), confirmation
+                confirmed = bridge_operation(
+                    container_name, "semantic_command", command="respond_to_unit_disband",
+                    response="proceed", confirm_disband=1, **catalog_guard(confirmation),
+                )
+                assert confirmed.get("ok"), confirmed
+                break
+            status = bridge_operation(container_name, "action_status", action_id=removed["action_id"])
+            assert status.get("action", {}).get("status") not in ("rejected", "outcome_unknown"), status
+            time.sleep(0.1)
+        else:
+            raise AssertionError("Identity compaction fixture did not reach native disband confirmation")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            status = bridge_operation(container_name, "action_status", action_id=removed["action_id"])
+            if status.get("action", {}).get("status") != "pending":
+                break
+            time.sleep(0.1)
+        assert status.get("action", {}).get("status") == "completed", status
     survivors = bridge_operation(
         container_name, "perspective_world_page",
         domain="units", cursor=0, limit=256,
@@ -312,6 +343,7 @@ def force_native_identity_compaction(container_name: str) -> dict:
         and isinstance(row.get("id"), int) and row.get("own_unit_ref")
     ]
     survivor_refs = sorted(str(row["own_unit_ref"]) for row in survivor_rows)
+    assert str(doomed["own_unit_ref"]) not in survivor_refs, survivors
     capsule = bridge_operation(container_name, "semantic_identity_state", action="export")
     handles = capsule.get("semantic_vehicle_handles")
     if capsule.get("ok") is not True or not isinstance(handles, list):
@@ -1115,7 +1147,7 @@ def main() -> int:
                 recovered_sidecar, "semantic_command", command="move_unit",
                 unit_id=actor_id, target_tile_id=pact_target,
                 match_id=choices["match_id"], session_id=choices["session_id"],
-                expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             )
             if not moved.get("ok") or not moved.get("queued"):
                 raise AssertionError(f"Pact-port movement did not queue: {moved}")
@@ -1145,7 +1177,7 @@ def main() -> int:
             recovered_sidecar, "semantic_command", command="board_transport",
             unit_id=passenger_id, transport_unit_id=transport_id,
             match_id=board_choices["match_id"], session_id=board_choices["session_id"],
-            expected_revision=board_choices["revision"],
+            choice_binding_id=board_choices["choice_binding_id"], expected_revision=board_choices["revision"],
         )
         if not boarded.get("ok") or boarded.get("boarded") is not True:
             raise AssertionError(f"native Pact-port boarding failed: {boarded}")

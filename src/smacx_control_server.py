@@ -1111,9 +1111,11 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                 manager = self._manager()
                 body = self._body()
                 match_id, action = recovery_match.groups()
+                operation = {"operation_id": body["operation_id"]} if "operation_id" in body else {}
                 if action == "checkpoint":
                     result = manager.checkpoint_match(
                         match_id, slot=str(body.get("slot", "control_recovery")),
+                        **operation,
                     )
                 elif action == "retry-after-update":
                     result = manager.retry_match_after_update(
@@ -1122,6 +1124,7 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                 else:
                     result = manager.recover_match(
                         match_id, refresh_runtime=body.get("refresh_runtime") is True,
+                        **operation,
                     )
                 self.server.control.audit(
                     auth["admin_id"], f"match.{action}", "match", match_id,

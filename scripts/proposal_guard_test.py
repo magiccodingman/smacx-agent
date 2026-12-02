@@ -22,6 +22,7 @@ def command(source: dict[str, Any], **arguments: object) -> dict[str, Any]:
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 

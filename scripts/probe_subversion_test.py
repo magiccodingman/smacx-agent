@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Contained regression for quoted semantic probe unit subversion."""
 import json, sys, time
+from native_command_guard import catalog_guard, same_snapshot_catalog
 from semantic_playthrough import handle_interaction
 from smacx_controller import bridge_request, new_game
 
@@ -25,11 +26,13 @@ def main():
                 if unit.get("owner") != snap.get("faction", {}).get("id") or not unit.get("ready"): continue
                 choices = bridge_request("semantic_choices", kind="unit_actions", unit_id=unit["id"])
                 bridge_request("semantic_command", command="skip_unit", match_id=choices["match_id"],
-                    session_id=choices["session_id"], expected_revision=choices["revision"], unit_id=unit["id"])
+                    session_id=choices["session_id"], choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"], unit_id=unit["id"])
             fresh = bridge_request("semantic_snapshot").get("snapshot", {})
             if fresh.get("interaction", {}).get("kind") == "turn":
-                bridge_request("semantic_command", command="end_turn", match_id=fresh["match_id"],
-                    session_id=fresh["session_id"], expected_revision=fresh["revision"])
+                management = same_snapshot_catalog(
+                    fresh, bridge_request("semantic_choices", kind="game_management")
+                )
+                bridge_request("semantic_command", command="end_turn", **catalog_guard(management))
             time.sleep(.2); continue
         choices = bridge_request("semantic_choices", kind="unit_actions", unit_id=probe["id"])
         choice = next((c for c in choices.get("choices", [])
@@ -37,7 +40,7 @@ def main():
         if not choice: emit("failure", choices); return 5
         result = bridge_request("semantic_command", timeout=12,
             command="execute_probe_subversion", match_id=choices["match_id"],
-            session_id=choices["session_id"], expected_revision=choices["revision"],
+            session_id=choices["session_id"], choice_binding_id=choices["choice_binding_id"], expected_revision=choices["revision"],
             unit_id=probe["id"], target_unit_id=choice["target_unit_id"],
             target_tile_id=choice["target_tile_id"], enhanced=1,
             confirm_probe_incident=1)

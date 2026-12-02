@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from semantic_playthrough import handle_interaction
 from smacx_controller import bridge_request, new_game
 
@@ -23,6 +24,7 @@ def command(source: dict[str, Any], command_name: str, **arguments: object) -> d
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -86,9 +88,13 @@ def main() -> int:
         stale = command(initial, "retire_unit_design", prototype_id=disposable_id, confirm_retire=1)
         fresh = choices()
         refused_retire = command(fresh, "retire_unit_design", prototype_id=disposable_id)
+        # Independent probe: require unchanged entities and consent terms.
+        fresh = same_catalog_state(
+            fresh, choices(),
+        )
         retired = command(fresh, "retire_unit_design", prototype_id=disposable_id, confirm_retire=1)
         emit("retirement", {"stale": stale, "refused": refused_retire, "retired": retired})
-        if stale.get("error", {}).get("code") != "stale_state" \
+        if stale.get("error", {}).get("code") != "consumed_choice_binding" \
         or refused_retire.get("error", {}).get("code") != "retire_confirmation_required" \
         or not retired.get("ok") or retired.get("active") is not False:
             return 6
@@ -121,6 +127,10 @@ def main() -> int:
             "upgrade_prototype",
             source_prototype_id=source_id,
             target_prototype_id=target_id,
+        )
+        # Independent probe: require unchanged entities and consent terms.
+        after_target = same_catalog_state(
+            after_target, choices(),
         )
         upgraded = command(
             after_target,

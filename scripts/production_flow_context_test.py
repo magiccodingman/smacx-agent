@@ -21,6 +21,8 @@ def main():
     identity = {'match_id':'match-flow','session_id':'session-flow','revision':'r1'}
     snapshot = {**identity,'turn':51,'protocol':{'phase':'turn'}}
     catalog = {**identity,'ok':True,'kind':'production','base_id':7,'population':1,
+        'choice_binding_id':'fixture-production-flow','choice_binding_turn':51,
+        'choice_entity_bindings':{'units':{},'bases':{'7':701}},
         'current':{'name':'Synthmetal Garrison','mineral_cost':30,'minerals_accumulated':1,'mineral_surplus':0},
         'choices':[{'command':'set_production','base_id':7,'item_id':0,'name':'Colony Pod',
                     'population_effect':{'epistemic_status':'conditional',
@@ -32,7 +34,7 @@ def main():
                         'invalidated_by':['production switch']}}]}
     original = copy.deepcopy(catalog)
     with patch.object(mcp,'_call',side_effect=lambda op,**kw: {'ok':True,'snapshot':snapshot} if op=='semantic_snapshot' else catalog), \
-         patch.object(mcp,'_resolve_managed_selectors',return_value=({'base_id':7},{'base_reverse':{7:'base-public'}})), \
+         patch.object(mcp,'_resolve_managed_selectors',return_value=({'base_id':7},{'base_reverse':{7:'base-public'},'native_base_handles':{7:701}})), \
          patch.object(mcp,'_pending_capability_gap',return_value=None), \
          patch.object(mcp,'_match_briefing_gate',return_value=None):
         result=mcp.smac_choices(kind='production',base_ref='base-public')

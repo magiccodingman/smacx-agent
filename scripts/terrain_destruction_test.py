@@ -8,6 +8,7 @@ import os
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from semantic_playthrough import handle_interaction
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 
@@ -24,6 +25,7 @@ def guarded(source: dict[str, Any], command: str, **arguments: object) -> dict[s
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -159,6 +161,10 @@ def main() -> int:
         if refused.get("error", {}).get("code") != "terrain_destruction_confirmation_required":
             return 8
 
+        # Independent probe: require unchanged entities and consent terms.
+        choices = same_catalog_state(
+            choices, bridge_request("semantic_choices", kind="unit_actions", unit_id=int(unit["id"])),
+        )
         hidden_layer = guarded(
             choices,
             "destroy_terrain_improvement",
@@ -172,6 +178,10 @@ def main() -> int:
             return 9
 
         if is_foreign:
+            # Independent probe: require unchanged entities and consent terms.
+            choices = same_catalog_state(
+                choices, bridge_request("semantic_choices", kind="unit_actions", unit_id=int(unit["id"])),
+            )
             hostility_refused = guarded(
                 choices,
                 "destroy_terrain_improvement",
@@ -184,6 +194,10 @@ def main() -> int:
                     != "hostility_confirmation_required":
                 return 10
 
+        # Independent probe: require unchanged entities and consent terms.
+        choices = same_catalog_state(
+            choices, bridge_request("semantic_choices", kind="unit_actions", unit_id=int(unit["id"])),
+        )
         queued = guarded(
             choices,
             "destroy_terrain_improvement",

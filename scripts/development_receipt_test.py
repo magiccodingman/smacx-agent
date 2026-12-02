@@ -92,18 +92,22 @@ print('definitive unchanged-position move rejection withholds only the exact ret
 
 # Actual managed choice query -> opaque selection -> guarded command -> receipt.
 import json
-context={'reverse_units':{7:'own-unit-7'},'reverse_locations':{99:'location-99'}}
+context={'reverse_units':{7:'own-unit-7'},'reverse_locations':{99:'location-99'},
+         'native_unit_handles':{7:701}}
+native_binding={'choice_binding_id':'fixture-development-binding','choice_binding_turn':9,
+                'choice_entity_bindings':{'units':{'7':701},'bases':{}}}
 for command,resolution in [('found_base','native_base_founded'),('terraform','native_terraform_work_observed')]:
     calls=[];journals=[]
     row={'command':command,'unit_id':7}
     if command=='terraform':row['former_id']=5
     def native(op,**args):
         if op=='semantic_snapshot':return {'ok':True,'snapshot':{**identity,'turn':9,'year':2109,'protocol':{'phase':'turn'}}}
-        if op=='semantic_choices':return {'ok':True,**identity,'kind':'unit_actions','ready':True,
+        if op=='semantic_choices':return {'ok':True,**identity,**native_binding,'kind':'unit_actions','ready':True,
             'movement_budget':{'movement_points':3,'moves_remaining':3,'movement_scale':3},
             'roles':{'colony':command=='found_base','former':command=='terraform'},'choices':[row]}
         if op=='semantic_command':
             assert args['command']==command and args['unit_id']==7 and args['expected_revision']=='r1'
+            assert args['choice_binding_id']==native_binding['choice_binding_id']
             if command=='terraform':assert args['former_id']==5
             calls.append(args);return {'ok':True,'queued':True,'action_id':1}
         if op=='action_status':return {'ok':True,'action':{'status':'completed','resolution':resolution,'native_call_attempted':True}}
@@ -124,11 +128,12 @@ print('development actions pass managed query, opaque execution, journal and rec
 calls=[];journals=[]
 def pod_native(op,**args):
     if op=='semantic_snapshot':return {'ok':True,'snapshot':{**identity,'turn':9,'year':2109,'protocol':{'phase':'turn'}}}
-    if op=='semantic_choices':return {'ok':True,**identity,'kind':'unit_actions','ready':True,
+    if op=='semantic_choices':return {'ok':True,**identity,**native_binding,'kind':'unit_actions','ready':True,
         'choices':[{'command':'collect_supply_pod','unit_id':7,'target_tile_id':99,
                     'consequential':True,'known_outcome':False}]}
     if op=='semantic_command':
         assert args['command']=='collect_supply_pod' and args['unit_id']==7 and args['target_tile_id']==99
+        assert args['choice_binding_id']==native_binding['choice_binding_id']
         calls.append(args);return {'ok':True,'command':'collect_supply_pod','queued':True,'action_id':2}
     if op=='action_status':return {'ok':True,'action':{'action_id':2,'command':'collect_supply_pod',
         'status':'completed','resolution':'native_supply_pod_resolved','native_call_attempted':True,

@@ -9,6 +9,7 @@ import argparse
 import json
 import time
 from pathlib import Path
+from native_command_guard import catalog_guard, same_selected_unit, same_snapshot_catalog
 from smacx_controller import bridge_request_to
 
 p = argparse.ArgumentParser(description=__doc__)
@@ -23,10 +24,16 @@ def request(op, **arguments):
     return bridge_request_to('127.0.0.1', a.port, token, op, timeout=8, **arguments)
 
 snapshot = request('semantic_snapshot')['snapshot']
+selected = next(row for row in request('list_units', scope='own', limit=1000)['items']
+                if row['id'] == a.unit_id)
+catalog = same_snapshot_catalog(snapshot, request('semantic_choices', kind='unit_actions',
+                                unit_id=a.unit_id, target_tile_id=a.target_tile_id))
+same_selected_unit(selected, catalog)
+assert any(row.get('command') == 'move_unit' and row.get('target_tile_id') == a.target_tile_id
+           for row in catalog.get('choices', [])), catalog
 queued = request('semantic_command', command='move_unit', unit_id=a.unit_id,
                  target_tile_id=a.target_tile_id,
-                 expected_revision=snapshot['revision'],
-                 match_id=snapshot['match_id'], session_id=snapshot['session_id'])
+                 **catalog_guard(catalog))
 assert queued.get('ok') and queued.get('queued'), queued
 started = time.monotonic()
 bases = request('list_bases')

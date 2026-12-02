@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from semantic_playthrough import handle_interaction
 from smacx_controller import bridge_request, new_game
 
@@ -23,6 +24,7 @@ def command(source: dict[str, Any], name: str, **arguments: object) -> dict[str,
         match_id=source["match_id"],
         session_id=source["session_id"],
         expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"],
         **arguments,
     )
 
@@ -133,7 +135,7 @@ def main() -> int:
             return 6
 
         stale_alert = command(combat_choices, "set_unit_on_alert", unit_id=combat_id)
-        if stale_alert.get("error", {}).get("code") != "stale_state":
+        if stale_alert.get("error", {}).get("code") != "consumed_choice_binding":
             emit("failure", {"stage": "stale_alert", "result": stale_alert})
             return 7
 
@@ -162,6 +164,9 @@ def main() -> int:
         if fabricated_mode.get("error", {}).get("code") != "former_automation_unavailable":
             return 9
 
+        former_choices = same_catalog_state(former_choices, bridge_request(
+            "semantic_choices", kind="unit_actions", unit_id=former_id
+        ))
         automated = command(
             former_choices, "automate_former", unit_id=former_id,
             automation_mode="full",
@@ -197,7 +202,7 @@ def main() -> int:
             former_choices, "automate_former", unit_id=former_id,
             automation_mode="full",
         )
-        if stale_former.get("error", {}).get("code") != "stale_state":
+        if stale_former.get("error", {}).get("code") != "consumed_choice_binding":
             emit("failure", {"stage": "stale_former", "result": stale_former})
             return 12
 

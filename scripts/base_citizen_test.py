@@ -22,6 +22,7 @@ def command(choices: dict, command_name: str, **arguments: object) -> dict:
         match_id=choices["match_id"],
         session_id=choices["session_id"],
         expected_revision=choices["revision"],
+        choice_binding_id=choices["choice_binding_id"],
         **arguments,
     )
 

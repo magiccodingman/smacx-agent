@@ -23,6 +23,7 @@ import tempfile
 import threading
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 from smacx_hermes import configure_profile
@@ -32,6 +33,7 @@ IMAGE = os.environ.get("SMACX_HERMES_IMAGE", "smacx-agent-harness:dev")
 BASE_URL = os.environ.get("SMACX_TEST_PROVIDER_BASE_URL", "").rstrip("/")
 MODEL = os.environ.get("SMACX_TEST_PROVIDER_MODEL", "")
 API_KEY = os.environ.get("SMACX_TEST_PROVIDER_API_KEY", "")
+CONTEXT_TOKEN = "synthetic-reasoning-history-context"
 
 
 def _response_metrics(body: bytes, content_type: str) -> dict[str, int]:
@@ -88,6 +90,34 @@ class Recorder:
                 incoming = self.rfile.read(int(self.headers.get("Content-Length", "0"))) \
                     if method == "POST" else None
                 request_json = json.loads(incoming) if incoming else None
+                parsed = urlsplit(self.path)
+                if parsed.path.startswith("/runtime-context") and (
+                    self.headers.get("Authorization") != f"Bearer {CONTEXT_TOKEN}"
+                ):
+                    self.send_error(401)
+                    return
+                if parsed.path == "/runtime-context":
+                    episode_id = parse_qs(parsed.query).get("episode_id", [""])[0]
+                    if method != "GET" or not episode_id:
+                        self.send_error(400)
+                        return
+                    body = json.dumps({
+                        "ok": True,
+                        "runtime_context": {
+                            "schema": "smacx.runtime-context.v1",
+                            "episode": {"episode_id": episode_id},
+                        },
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if parsed.path == "/runtime-context/episode-ended" and method == "POST":
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 suffix = self.path
                 if suffix.startswith("/v1"):
                     suffix = suffix[3:]
@@ -176,14 +206,17 @@ def set_preserve(root: Path, profile_id: str, preserve: bool) -> None:
     path.write_text(json.dumps(config), encoding="utf-8")
 
 
-def run(root: Path, profile_id: str, reasoning: str, query: str) -> None:
+def run(root: Path, profile_id: str, reasoning: str, query: str, runtime_url: str) -> None:
     system_path = root / "profiles" / profile_id / "SYSTEM.md"
     system_hash = hashlib.sha256(system_path.read_bytes()).hexdigest()
+    (root / "runtime-context-token").write_text(CONTEXT_TOKEN, encoding="utf-8")
     command = [
         "docker", "run", "--rm", "--network", "host",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "-v", f"{root}:/opt/data", "-e", "HOME=/opt/data", "-e", "HERMES_HOME=/opt/data",
         "-e", "SMACX_STRICT_SYSTEM_PROMPT=1",
+        "-e", f"SMACX_RUNTIME_CONTEXT_URL={runtime_url}",
+        "-e", "SMACX_RUNTIME_CONTEXT_TOKEN_FILE=/opt/data/runtime-context-token",
         "-e", f"SMACX_SYSTEM_PROMPT_FILE=/opt/data/profiles/{profile_id}/SYSTEM.md",
         "-e", f"SMACX_SYSTEM_PROMPT_SHA256={system_hash}",
         "--entrypoint", "/opt/hermes/.venv/bin/hermes", IMAGE,
@@ -203,8 +236,12 @@ def run(root: Path, profile_id: str, reasoning: str, query: str) -> None:
 def completion_for_query(recorder: Recorder, before: int, query: str) -> dict[str, Any]:
     def contains_query(call: dict[str, Any]) -> bool:
         messages = call["request"].get("messages") or []
-        return bool(messages and messages[-1].get("role") == "user" and
-                    messages[-1].get("content") == query)
+        if not messages or messages[-1].get("role") != "user":
+            return False
+        prompt, context_tag, _ = str(messages[-1].get("content")).partition(
+            "\n\n<SMACX_RUNTIME_CONTEXT"
+        )
+        return bool(context_tag) and prompt == query
     calls = [call for call in recorder.calls[before:] if contains_query(call)]
     if not calls or calls[-1]["status"] >= 300:
         raise AssertionError(f"No accepted primary completion after call {before}")
@@ -268,12 +305,13 @@ def main() -> int:
     with Recorder() as recorder, tempfile.TemporaryDirectory(prefix="smacx-history-live-") as temporary:
         base = Path(temporary)
         proxy_url = f"http://127.0.0.1:{recorder.server.server_port}/v1"
+        runtime_url = f"http://127.0.0.1:{recorder.server.server_port}/runtime-context"
         seed = base / "seed"
         profile_id = "smacx-reasoning-history-live"
         configure(seed, proxy_url, profile_id, False)
         before = len(recorder.calls)
         first_query = "Reason carefully and show a concise derivation: compute 37^41 modulo 1009."
-        run(seed, profile_id, "low", first_query)
+        run(seed, profile_id, "low", first_query, runtime_url)
         first = completion_for_query(recorder, before, first_query)
         historical_reasoning = first["metrics"]["reasoning_chars"]
         if historical_reasoning <= 0:
@@ -287,10 +325,10 @@ def main() -> int:
         set_preserve(true_root, profile_id, True)
         second_query = "Answer with exactly one word: what color is a clear daytime sky?"
         before = len(recorder.calls)
-        run(false_root, profile_id, "low", second_query)
+        run(false_root, profile_id, "low", second_query, runtime_url)
         preserve_false = completion_for_query(recorder, before, second_query)
         before = len(recorder.calls)
-        run(true_root, profile_id, "low", second_query)
+        run(true_root, profile_id, "low", second_query, runtime_url)
         preserve_true = completion_for_query(recorder, before, second_query)
         false_request = preserve_false["request"]
         true_request = preserve_true["request"]
@@ -334,7 +372,7 @@ def main() -> int:
                 effort_profile = f"smacx-reasoning-effort-{effort}-{index}"
                 configure(effort_root, proxy_url, effort_profile, False)
                 before = len(recorder.calls)
-                run(effort_root, effort_profile, effort, effort_prompt)
+                run(effort_root, effort_profile, effort, effort_prompt, runtime_url)
                 call = completion_for_query(recorder, before, effort_prompt)
                 request = call["request"]
                 nested = request.get("reasoning")

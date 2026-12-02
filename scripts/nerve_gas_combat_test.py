@@ -8,6 +8,7 @@ import os
 import time
 from typing import Any
 
+from native_command_guard import same_catalog_state
 from smacx_controller import BridgeUnavailable, bridge_request, new_game
 from semantic_playthrough import handle_interaction
 
@@ -20,7 +21,8 @@ def command(source: dict[str, Any], **arguments: object) -> dict[str, Any]:
     return bridge_request(
         "semantic_command", timeout=12,
         match_id=source["match_id"], session_id=source["session_id"],
-        expected_revision=source["revision"], **arguments,
+        expected_revision=source["revision"],
+        choice_binding_id=source["choice_binding_id"], **arguments,
     )
 
 
@@ -206,6 +208,10 @@ def main() -> int:
             emit("failure", {"stage": "atrocity_gate", "result": refused,
                              "snapshot": still_open})
             return 9
+        # Independent probe: require unchanged entities and consent terms.
+        nerve = same_catalog_state(
+            nerve, bridge_request("semantic_choices", kind="interaction"),
+        )
         resolved = command(
             nerve, command="respond_to_nerve_gas", response="commit",
             confirm_atrocity=1,
@@ -227,9 +233,7 @@ def main() -> int:
     stale = command(
         nerve, command="respond_to_nerve_gas", response="conventional",
     )
-    if stale.get("ok") or stale.get("error", {}).get("code") not in {
-        "stale_state", "wrong_choice_phase", "popup_transition_pending",
-    }:
+    if stale.get("ok") or stale.get("error", {}).get("code") not in {"consumed_choice_binding"}:
         emit("failure", {"stage": "stale_replay", "result": stale})
         return 11
     emit("pass", {

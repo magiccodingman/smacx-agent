@@ -14,9 +14,9 @@ information = re.search(r'bool reviewed_information_popup\(.*?\n}', source, re.S
 liberation = re.search(r'label\.compare\(0, sizeof\("LIBERATEBASE"\).*?== 0', source).group()
 program = '#include <string>\n#include <cassert>\n' + function + information + '''
 int main() {
- for (auto label : {"SPORESLAUNCHED", "SPOREFOREST", "PRODUPGRADE", "PERIHELION", "PERIHELIONENDS", "SUNSPOTS", "NOMORESPOTS"})
+ for (auto label : {"MINDCONTROL0", "MINDCONTROL1", "MINDCONTROL2", "SPORESLAUNCHED", "SPOREFOREST", "PRODUPGRADE", "PERIHELION", "PERIHELIONENDS", "SUNSPOTS", "NOMORESPOTS"})
   assert(reviewed_information_popup(label));
- for (auto label : {"SPORESLAUNCHEDX", "SPORE", "SPOREFOREST0", "MONOLITH", "WEASELOUT", "ASKPRODUPGRADE"})
+ for (auto label : {"MINDCONTROL", "MINDCONTROL3", "MINDCONTROL10", "SPORESLAUNCHEDX", "SPORE", "SPOREFOREST0", "MONOLITH", "WEASELOUT", "ASKPRODUPGRADE"})
   assert(!reviewed_information_popup(label));
  for (auto label : {"DEMANDBRIBE0", "DEMANDBRIBE1", "DEMANDBRIBE12"})
   assert(bribe_demand_label(label));

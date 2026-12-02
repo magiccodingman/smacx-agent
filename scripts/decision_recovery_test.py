@@ -32,7 +32,9 @@ def bridge(operation, **arguments):
         reads.append(arguments)
         if fail_read:
             raise RuntimeError('controlled unavailable bridge')
-        return {'ok': True, **identity, 'choices': [{'command': 'skip_unit', 'label': 'Skip unit'}]}
+        return {'ok': True, **identity, 'choice_binding_id': 'fixture-native-binding',
+                'choice_binding_turn': 8, 'choice_entity_bindings': {'units': {}, 'bases': {}},
+                'choices': [{'command': 'skip_unit', 'label': 'Skip unit'}]}
     if operation == 'semantic_command':
         writes.append(arguments)
         return {'ok': True, 'changed': True}

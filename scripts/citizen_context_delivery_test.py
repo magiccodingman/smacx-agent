@@ -10,11 +10,13 @@ from smacx_diagnostic_summary import summary
 state = {'revision': 'r1', 'specialist': False, 'worked': 1}
 commands, journaled = [], []
 identity = {'match_id': 'match-citizen-context', 'session_id': 'session-citizen'}
-context = {'reverse_bases': {7: 'base-public'},
+context = {'reverse_bases': {7: 'base-public'}, 'native_base_handles': {7: 701},
            'reverse_locations': {101: 'location-101', 102: 'location-102'}}
 
 def catalog():
     return {**identity, 'revision': state['revision'], 'ok': True, 'kind': 'base_citizens',
+        'choice_binding_id': 'fixture-citizens-' + state['revision'], 'choice_binding_turn': 33,
+        'choice_entity_bindings': {'units': {}, 'bases': {'7': 701}},
         'base_id': 7, 'population': 1, 'governor_manages_citizens': False,
         'specialists': [{'specialist_index': 0, 'citizen_id': 0, 'name': 'Doctor'}] if state['specialist'] else [],
         'available_specialist_types': [{'citizen_id': 0, 'name': 'Doctor', 'economy': 0, 'psych': 2, 'labs': 0}],
@@ -34,6 +36,7 @@ def native(operation, **arguments):
         return catalog()
     assert operation == 'semantic_command', operation
     assert arguments['expected_revision'] == state['revision'], arguments
+    assert arguments['choice_binding_id'] == 'fixture-citizens-' + state['revision'], arguments
     commands.append(dict(arguments))
     if arguments['command'] == 'convert_worker_to_specialist':
         assert arguments['tile_index'] == 1 and not state['specialist']
@@ -64,7 +67,8 @@ with patch.object(mcp, '_call', side_effect=native), \
     choice = first['choices'][0]
     assert choice['allocation_location_ref'] == 'location-101'
     assert 'reassign' in choice['meaning']
-    for key in ('base_id', 'tile_id', 'tile_index', 'specialist_index', 'citizen_id', 'private_extra'):
+    for key in ('base_id', 'tile_id', 'tile_index', 'specialist_index', 'citizen_id', 'private_extra',
+                'choice_binding_id', 'choice_binding_turn', 'choice_entity_bindings', 'native_identity_handle'):
         assert '"'+key+'"' not in json.dumps(first), key
     converted = mcp.smac_execute_choice(first['decision_id'], choice['choice_id'])
     assert converted['ok'], converted

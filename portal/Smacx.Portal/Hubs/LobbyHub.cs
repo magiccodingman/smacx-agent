@@ -24,7 +24,7 @@ public sealed class LobbyHub(
     {
         var userId = Context.User?.FindFirstValue(ClaimTypes.NameIdentifier);
         if (userId is not null)
-            Context.Items[AccountRevocationKey] = accountConnections.Token(userId)
+            Context.Items[AccountRevocationKey] = accountConnections.Token(Context.User)
                 .Register(Context.Abort);
         return base.OnConnectedAsync();
     }

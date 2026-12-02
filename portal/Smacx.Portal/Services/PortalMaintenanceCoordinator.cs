@@ -27,7 +27,7 @@ public sealed class PortalMaintenanceCoordinator(
         } while (await timer.WaitForNextTickAsync(stoppingToken));
     }
 
-    private async Task ProcessOneAsync(CancellationToken cancellationToken)
+    internal async Task ProcessOneAsync(CancellationToken cancellationToken)
     {
         await using var scope = scopes.CreateAsyncScope();
         var database = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -83,131 +83,146 @@ public sealed class PortalMaintenanceCoordinator(
         }
         try
         {
+            if (operation.CompletedSteps >= 2 &&
+                proposal.Kind is "native_resolution_change" or "continue_without_player" or
+                    "reclaim_player_seat" or "transfer_host")
+            {
+                var paired = await database.PortalStableCheckpoints.AsNoTracking()
+                    .AnyAsync(item => item.OperationId == operation.OperationId &&
+                        item.Stability == "paired_operation_verified", cancellationToken);
+                if (!paired)
+                    throw new InvalidOperationException(
+                        "legacy_maintenance_checkpoint_requires_operator_recovery: This interrupted operation predates checkpoint correlation. Recover the parked campaign with its previous roster, then submit the change again.");
+            }
             operation.Status = "running";
-            await StepAsync(database, operation, "quiescing_native_peers",
-                "Waiting for all managed peers and native packets to become stable.", 0,
-                cancellationToken);
-            using var checkpointDocument = await control.PostRawAsync(
-                $"api/v1/matches/{proposal.MatchId}/checkpoint",
-                new { slot = "control_recovery" }, cancellationToken);
-            var checkpoint = checkpointDocument.RootElement.GetProperty("checkpoint");
-            operation.StableTurn = checkpoint.TryGetProperty("turn", out var turn) &&
-                turn.ValueKind == JsonValueKind.Number ? turn.GetInt32() : null;
-            operation.StableYear = checkpoint.TryGetProperty("year", out var year) &&
-                year.ValueKind == JsonValueKind.Number ? year.GetInt32() : null;
-            database.PortalStableCheckpoints.Add(new PortalStableCheckpoint
+            // CompletedSteps is the durable boundary. Write the phase before a
+            // control request; replay only that idempotent step after restart.
+            if (operation.CompletedSteps < 2)
             {
-                MatchId = proposal.MatchId, OperationId = operation.OperationId,
-                Slot = checkpoint.GetProperty("slot").GetString() ?? "control_recovery",
-                Turn = operation.StableTurn, Year = operation.StableYear,
-                SeatMapJson = "[]", Stability = "three_sample_verified",
-            });
-            await StepAsync(database, operation, "checkpoint_verified",
-                $"Stable checkpoint captured at turn {operation.StableTurn?.ToString() ?? "?"}.", 2,
-                cancellationToken);
-            // Only stop autonomous callers after the native save is verified.
-            // They may need to resolve an ordinary popup or finish a legal
-            // action before the match can reach the safe boundary.
-            await StopHarnessRunsAsync(control, proposal.MatchId, cancellationToken);
-            using (await control.PostRawAsync(
-                $"api/v1/matches/{proposal.MatchId}/park", new { }, cancellationToken)) { }
-            await StepAsync(database, operation, "workers_parked",
-                "Every managed game worker is parked at the paired checkpoint.", 3,
-                cancellationToken);
-
-            if (proposal.Kind == "native_resolution_change")
-            {
-                using var payload = JsonDocument.Parse(proposal.PayloadJson);
-                var profileId = payload.RootElement.GetProperty("profileId").GetString()!;
-                using (await control.PostRawAsync(
-                    $"api/v1/matches/{proposal.MatchId}/resolution",
-                    new { profile_id = profileId }, cancellationToken)) { }
-                await StepAsync(database, operation, "resolution_applied",
-                    $"Native framebuffer profile {profileId} is ready for the new worker lifetime.", 4,
+                await StepAsync(database, operation, "quiescing_native_peers",
+                    "Waiting for all managed peers and native packets to become stable.", 0,
                     cancellationToken);
-                using (await control.PostRawAsync(
-                    $"api/v1/matches/{proposal.MatchId}/recover", new { }, cancellationToken)) { }
-                await CompleteAsync(database, proposal, operation, "running",
-                    "Resolution changed and every managed seat recovered from the stable checkpoint.",
+                using var checkpointDocument = await control.PostRawAsync(
+                    $"api/v1/matches/{proposal.MatchId}/checkpoint",
+                    new { slot = "control_recovery", operation_id = operation.OperationId }, cancellationToken);
+                var checkpoint = checkpointDocument.RootElement.GetProperty("checkpoint");
+                operation.StableTurn = checkpoint.TryGetProperty("turn", out var turn) &&
+                    turn.ValueKind == JsonValueKind.Number ? turn.GetInt32() : null;
+                operation.StableYear = checkpoint.TryGetProperty("year", out var year) &&
+                    year.ValueKind == JsonValueKind.Number ? year.GetInt32() : null;
+                if (!await database.PortalStableCheckpoints.AnyAsync(
+                        item => item.OperationId == operation.OperationId, cancellationToken))
+                    database.PortalStableCheckpoints.Add(new PortalStableCheckpoint
+                    {
+                        CheckpointId = checkpoint.GetProperty("checkpoint_id").GetString()!,
+                        MatchId = proposal.MatchId, OperationId = operation.OperationId,
+                        Slot = checkpoint.GetProperty("slot").GetString() ?? "control_recovery",
+                        Sha256 = checkpoint.GetProperty("native_save_sha256").GetString(),
+                        Bytes = checkpoint.GetProperty("native_save_bytes").GetInt64(),
+                        Turn = operation.StableTurn, Year = operation.StableYear,
+                        SeatMapJson = "[]", Stability = "paired_operation_verified",
+                    });
+                await StepAsync(database, operation, "checkpoint_verified",
+                    $"Stable checkpoint captured at turn {operation.StableTurn?.ToString() ?? "?"}.", 2,
                     cancellationToken);
             }
-            else if (proposal.Kind == "continue_without_player")
+            if (operation.CompletedSteps < 3)
             {
-                var seatIndex = SeatIndex(proposal.PayloadJson);
-                using (await control.PostRawAsync(
-                    $"api/v1/matches/{proposal.MatchId}/seat-controller",
-                    new { seat_index = seatIndex, delegated = true }, cancellationToken)) { }
-                await StepAsync(database, operation, "temporary_controller_applied",
-                    $"Seat {seatIndex + 1} will continue under the stock game AI.", 4,
+                var parkingMatch = await database.PortalMatches.SingleAsync(
+                    item => item.MatchId == proposal.MatchId, cancellationToken);
+                parkingMatch.Status = "parking";
+                parkingMatch.UpdatedAt = DateTimeOffset.UtcNow;
+                await StepAsync(database, operation, "parking_workers",
+                    "Stopping autonomous callers and parking the checkpointed workers.", 2,
                     cancellationToken);
+                await StopHarnessRunsAsync(control, proposal.MatchId, cancellationToken);
                 using (await control.PostRawAsync(
-                    $"api/v1/matches/{proposal.MatchId}/recover", new { }, cancellationToken)) { }
-                var seat = await database.PortalLobbySeats.SingleAsync(item =>
-                    item.MatchId == proposal.MatchId && item.SeatIndex == seatIndex,
-                    cancellationToken);
-                seat.DelegationStatus = "active";
-                seat.TemporaryControllerKind = "native_ai";
-                seat.DelegatedAt = DateTimeOffset.UtcNow;
-                seat.ConnectionState = "delegated";
-                await CompleteAsync(database, proposal, operation, "running",
-                    $"{seat.PlayerHandle ?? $"Seat {seatIndex + 1}"} is temporarily controlled by the stock game AI.",
+                    $"api/v1/matches/{proposal.MatchId}/park", new { }, cancellationToken)) { }
+                await StepAsync(database, operation, "workers_parked",
+                    "Every managed game worker is parked at the paired checkpoint.", 3,
                     cancellationToken);
             }
-            else if (proposal.Kind == "reclaim_player_seat")
-            {
-                var seatIndex = SeatIndex(proposal.PayloadJson);
-                using (await control.PostRawAsync(
-                    $"api/v1/matches/{proposal.MatchId}/seat-controller",
-                    new { seat_index = seatIndex, delegated = false }, cancellationToken)) { }
-                await StepAsync(database, operation, "player_controller_restored",
-                    $"Seat {seatIndex + 1} is reserved for its returning player.", 4,
-                    cancellationToken);
-                using (await control.PostRawAsync(
-                    $"api/v1/matches/{proposal.MatchId}/recover", new { }, cancellationToken)) { }
-                var seat = await database.PortalLobbySeats.SingleAsync(item =>
-                    item.MatchId == proposal.MatchId && item.SeatIndex == seatIndex,
-                    cancellationToken);
-                seat.DelegationStatus = "none";
-                seat.TemporaryControllerKind = "none";
-                seat.DelegatedAt = null;
-                seat.ConnectionState = "awaiting_browser";
-                await CompleteAsync(database, proposal, operation, "running",
-                    $"{seat.PlayerHandle ?? $"Seat {seatIndex + 1}"} reclaimed the saved faction.",
-                    cancellationToken);
-            }
-            else if (proposal.Kind == "transfer_host")
-            {
-                var seatIndex = SeatIndex(proposal.PayloadJson);
-                using (await control.PostRawAsync(
-                    $"api/v1/matches/{proposal.MatchId}/host-seat",
-                    new { seat_index = seatIndex }, cancellationToken)) { }
-                var portalSeats = await database.PortalLobbySeats.Where(item =>
-                    item.MatchId == proposal.MatchId).ToArrayAsync(cancellationToken);
-                foreach (var portalSeat in portalSeats)
-                    portalSeat.IsManagedHost = portalSeat.SeatIndex == seatIndex;
-                await StepAsync(database, operation, "host_selected",
-                    $"Seat {seatIndex + 1} will host the recovered native session.", 4,
-                    cancellationToken);
-                using (await control.PostRawAsync(
-                    $"api/v1/matches/{proposal.MatchId}/recover", new { }, cancellationToken)) { }
-                await CompleteAsync(database, proposal, operation, "running",
-                    $"Native host authority moved to seat {seatIndex + 1}.",
-                    cancellationToken);
-            }
-            else if (proposal.Kind == "park_match")
+            var kind = proposal.Kind;
+            if (kind == "park_match")
             {
                 await CompleteAsync(database, proposal, operation, "parked",
                     "The match is safely parked and ready to resume later.", cancellationToken);
+                return;
             }
-            else if (proposal.Kind == "end_match")
+            if (kind == "end_match")
             {
+                await StepAsync(database, operation, "completing_match",
+                    "Sealing the campaign and releasing completed worker storage.", 4, cancellationToken);
                 using (await control.PostRawAsync(
                     $"api/v1/matches/{proposal.MatchId}/complete", new { }, cancellationToken)) { }
                 await CompleteAsync(database, proposal, operation, "completed",
                     "The match ended after its final stable checkpoint.", cancellationToken);
+                return;
             }
+            if (kind is not ("native_resolution_change" or "continue_without_player" or
+                    "reclaim_player_seat" or "transfer_host"))
+                throw new InvalidOperationException("unsupported_maintenance_operation");
+            if (operation.CompletedSteps < 4)
+            {
+                await StepAsync(database, operation, "applying_configuration",
+                    "Applying the approved configuration to the parked campaign.", 3, cancellationToken);
+                string phase;
+                if (kind == "native_resolution_change")
+                {
+                    using var payload = JsonDocument.Parse(proposal.PayloadJson);
+                    var profileId = payload.RootElement.GetProperty("profileId").GetString()!;
+                    using (await control.PostRawAsync(
+                        $"api/v1/matches/{proposal.MatchId}/resolution",
+                        new { profile_id = profileId }, cancellationToken)) { }
+                    phase = "resolution_applied";
+                }
+                else if (kind == "transfer_host")
+                {
+                    using (await control.PostRawAsync(
+                        $"api/v1/matches/{proposal.MatchId}/host-seat",
+                        new { seat_index = SeatIndex(proposal.PayloadJson) }, cancellationToken)) { }
+                    phase = "host_selected";
+                }
+                else
+                {
+                    using (await control.PostRawAsync(
+                        $"api/v1/matches/{proposal.MatchId}/seat-controller",
+                        new { seat_index = SeatIndex(proposal.PayloadJson),
+                            delegated = kind == "continue_without_player" }, cancellationToken)) { }
+                    phase = kind == "continue_without_player" ? "temporary_controller_applied" : "player_controller_restored";
+                }
+                await StepAsync(database, operation, phase,
+                    "The approved configuration is ready for checkpoint recovery.", 4, cancellationToken);
+            }
+            await StepAsync(database, operation, "recovering_workers",
+                "Recovering every managed seat from this operation's paired checkpoint.", 4, cancellationToken);
+            using (await control.PostRawAsync(
+                $"api/v1/matches/{proposal.MatchId}/recover",
+                new { operation_id = operation.OperationId }, cancellationToken)) { }
+            // Publish the portal roster only after native recovery succeeds.
+            if (kind is "continue_without_player" or "reclaim_player_seat")
+            {
+                var index = SeatIndex(proposal.PayloadJson);
+                var seat = await database.PortalLobbySeats.SingleAsync(item =>
+                    item.MatchId == proposal.MatchId && item.SeatIndex == index, cancellationToken);
+                var delegated = kind == "continue_without_player";
+                seat.DelegationStatus = delegated ? "active" : "none";
+                seat.TemporaryControllerKind = delegated ? "native_ai" : "none";
+                seat.DelegatedAt = delegated ? DateTimeOffset.UtcNow : null;
+                seat.ConnectionState = delegated ? "delegated" : "awaiting_browser";
+            }
+            else if (kind == "transfer_host")
+            {
+                var index = SeatIndex(proposal.PayloadJson);
+                var seats = await database.PortalLobbySeats.Where(item =>
+                    item.MatchId == proposal.MatchId).ToArrayAsync(cancellationToken);
+                foreach (var seat in seats) seat.IsManagedHost = seat.SeatIndex == index;
+            }
+            await CompleteAsync(database, proposal, operation, "running",
+                "The approved change completed and every managed seat recovered from the stable checkpoint.",
+                cancellationToken);
         }
-        catch (ControlPlaneException exception) when (IsSafeBoundaryWait(exception))
+        catch (ControlPlaneException exception) when (operation.CompletedSteps < 2 && IsSafeBoundaryWait(exception))
         {
             operation.Status = "queued";
             operation.Phase = "waiting_for_safe_boundary";
@@ -216,8 +231,25 @@ public sealed class PortalMaintenanceCoordinator(
             await database.SaveChangesAsync(CancellationToken.None);
             await NotifyAsync(proposal.MatchId, CancellationToken.None);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Shutdown is an interruption, not a failed native operation.
+            throw;
+        }
+        catch (Exception exception) when (exception is OperationCanceledException ||
+            exception is ControlPlaneException controlFailure &&
+                (controlFailure.Code is "control_unavailable" or "invalid_control_response" ||
+                 IsTransientLifecycleConflict(controlFailure)))
+        {
+            operation.Status = "queued";
+            operation.Summary = "The control response was interrupted. The recorded maintenance phase will resume automatically.";
+            operation.UpdatedAt = DateTimeOffset.UtcNow;
+            await database.SaveChangesAsync(CancellationToken.None);
+            await NotifyAsync(proposal.MatchId, CancellationToken.None);
+        }
         catch (Exception exception)
         {
+            if (operation.Status == "completed") return;
             operation.Status = "failed"; operation.Phase = "failed";
             operation.Summary = $"Maintenance stopped safely: {exception.Message}"[..Math.Min(
                 2000, $"Maintenance stopped safely: {exception.Message}".Length)];

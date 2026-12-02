@@ -857,6 +857,11 @@ public sealed class PortalMatchSupervisor(
         PortalMatchProfile match, CancellationToken cancellationToken)
     {
         if (match.Status != "running") return;
+        if (await database.PortalMaintenanceOperations.AsNoTracking().AnyAsync(item =>
+                item.MatchId == match.MatchId && item.Kind != "capability_recovery" &&
+                (item.Status == "queued" || item.Status == "running") &&
+                item.CompletedSteps >= 2, cancellationToken))
+            return;
         // A capability incident is a deliberate fail-closed latch. The control
         // plane stops the active run, and the portal must not mistake that
         // absence for an invitation to create a replacement run every cycle.
@@ -928,6 +933,12 @@ public sealed class PortalMatchSupervisor(
                     Summary = $"Started {profile.DisplayName} ({profile.ModelId}, {profile.ReasoningEffort}, {GenerationPreset(profile.GenerationSettingsJson)}).",
                 });
                 await database.SaveChangesAsync(cancellationToken);
+            }
+            catch (ControlPlaneException exception) when (exception.Code == "match_maintenance_in_progress")
+            {
+                // The checkpoint may have committed after this cycle read the
+                // portal phase. Native maintenance owns the next transition.
+                return;
             }
             catch (ControlPlaneException exception) when (exception.Code == "harness_run_already_active_for_seat")
             {

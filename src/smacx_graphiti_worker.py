@@ -43,12 +43,17 @@ class RecallBroker:
         query = str(body.get("query") or "").strip()
         if not 2 <= len(query) <= 4000:
             return {"ok": False, "error": "invalid_graphiti_query", "facts": []}
+        timeline = self.store.active_timeline_id(scope)
+        namespace = self.store.graph_namespace(scope, timeline_id=timeline)
         facts = await self.sink.search(
-            self.store.graph_namespace(scope), query,
+            namespace, query,
             min(max(int(body.get("limit", 6)), 1), 20),
         )
+        if self.store.active_timeline_id(scope) != timeline:
+            return {"ok": False, "error": "graphiti_timeline_changed", "facts": [],
+                    "namespace": namespace}
         return {
-            "ok": True, "facts": facts, "namespace": self.store.graph_namespace(scope),
+            "ok": True, "facts": facts, "namespace": namespace,
             "fair_play_scope": {
                 "match_id": scope.match_id, "agent_id": scope.agent_id,
                 "perspective_id": scope.perspective_id,
@@ -168,7 +173,8 @@ def _claim_rebuild(store: SmacxStore) -> dict[str, Any] | None:
     with store.transaction() as connection:
         row = connection.execute(
             "SELECT * FROM graphiti_rebuild_requests WHERE status='queued' "
-            "ORDER BY created_unix LIMIT 1"
+            "AND coalesce(json_extract(result_json, '$.retry_after_unix'), 0) <= ? "
+            "ORDER BY created_unix LIMIT 1", (time.time(),),
         ).fetchone()
         if not row:
             return None
@@ -198,18 +204,24 @@ def graphiti_rebuild_timeout_seconds() -> float:
     return min(max(value, 60.0), 3600.0)
 
 
-def _finish_rebuild(store: SmacxStore, rebuild_id: str, result: dict[str, Any]) -> None:
-    okay = result.get("ok") is True
+def _finish_rebuild(store: SmacxStore, rebuild_id: str, result: dict[str, Any], *,
+                    retry_delay: float = 30.0) -> None:
+    okay = result.get("ok") is True and result.get("complete") is True
+    blocked = result.get("status") == "blocked"
+    if blocked:
+        # Keep the durable admission barrier pending without spinning on the
+        # same unpublished event or starving other scopes' eligible rebuilds.
+        result = {**result, "retry_after_unix": time.time() + max(1.0, retry_delay)}
     with store.transaction() as connection:
         connection.execute(
             "UPDATE graphiti_rebuild_requests SET status=?, result_json=?, last_error=?, "
-            "completed_unix=? WHERE rebuild_id=? AND status='running'",
-            ("completed" if okay else "failed",
+            "completed_unix=?, started_unix=CASE WHEN ? THEN NULL ELSE started_unix END "
+            "WHERE rebuild_id=? AND status='running'",
+            ("queued" if blocked else ("completed" if okay else "failed"),
              json.dumps(result, sort_keys=True, separators=(",", ":")),
              None if okay else str(result.get("error", "graphiti_rebuild_failed"))[:2000],
-             time.time(), rebuild_id),
+             None if blocked else time.time(), blocked, rebuild_id),
         )
-
 
 async def run(database: Path, *, interval: float, limit: int) -> int:
     store = SmacxStore(database)
@@ -225,6 +237,7 @@ async def run(database: Path, *, interval: float, limit: int) -> int:
         signal.signal(name, stop)
     sink = None
     sink_fingerprint = None
+    projector = None
     _state(store, "starting")
     heartbeat = asyncio.create_task(_heartbeat(store, stopping))
     try:
@@ -235,6 +248,7 @@ async def run(database: Path, *, interval: float, limit: int) -> int:
                     await sink.close()
                     sink = None
                     sink_fingerprint = None
+                    projector = None
                 _state(store, "disabled")
             else:
                 scopes = _scopes(store)
@@ -248,7 +262,8 @@ async def run(database: Path, *, interval: float, limit: int) -> int:
                         sink = await GraphitiCoreSink.from_config(config)
                         sink_fingerprint = config.fingerprint
                         broker.sink = sink
-                    projector = GraphitiProjector(store, sink)
+                        projector = GraphitiProjector(store, sink)
+                    assert projector is not None
                     projected = failed = 0
                     rebuild = _claim_rebuild(store)
                     if rebuild:
@@ -273,6 +288,8 @@ async def run(database: Path, *, interval: float, limit: int) -> int:
                                         if isinstance(retired, list) else []
                                     ),
                                     limit=limit,
+                                    timeout_seconds=graphiti_rebuild_timeout_seconds(),
+                                    timeline_id=str(request.get("timeline_id") or "") or None,
                                 ),
                                 timeout=graphiti_rebuild_timeout_seconds(),
                             )
@@ -291,9 +308,10 @@ async def run(database: Path, *, interval: float, limit: int) -> int:
                             }
                         if request:
                             result["request"] = request
-                        _finish_rebuild(store, str(rebuild["rebuild_id"]), result)
+                        _finish_rebuild(store, str(rebuild["rebuild_id"]), result,
+                                        retry_delay=interval)
                         projected += int(result.get("projected", 0))
-                        failed += int(not result.get("ok"))
+                        failed += int(not result.get("ok") and not result.get("blocked"))
                         # Checkpoint recovery may enqueue one rebuild per managed
                         # perspective. Drain that durable queue before optional
                         # background projection so an unrelated slow provider
@@ -302,7 +320,8 @@ async def run(database: Path, *, interval: float, limit: int) -> int:
                                active_scopes=len(scopes), projected=projected,
                                failed=failed,
                                error=("one_or_more_rebuilds_failed" if failed else None),
-                               phase="rebuilding", projection=projected > 0)
+                               phase=("waiting_for_publication" if result.get("blocked")
+                                      else "rebuilding"), projection=projected > 0)
                         continue
                     for scope in scopes:
                         result = await projector.run_once(scope, limit=limit)
@@ -321,6 +340,7 @@ async def run(database: Path, *, interval: float, limit: int) -> int:
                             pass
                         sink = None
                         sink_fingerprint = None
+                        projector = None
                     _state(store, "degraded", active_scopes=len(scopes), failed=1,
                            error=f"{type(exc).__name__}:{exc}")
             try:

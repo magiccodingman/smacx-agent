@@ -62,6 +62,7 @@ def main() -> int:
                 match_id=choices["match_id"],
                 session_id=choices["session_id"],
                 expected_revision=choices["revision"],
+                choice_binding_id=choices["choice_binding_id"],
                 slot=slot,
             )
             if not result.get("ok") or not save_path.is_file() or save_path.stat().st_size < 1024:

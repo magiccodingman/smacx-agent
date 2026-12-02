@@ -1934,10 +1934,11 @@ class SmacxStore:
             ).fetchall()
         return [self._decode_row(row, "payload_json") for row in rows]
 
-    def projection_cursor(self, scope: MemoryScope, projector: str) -> dict[str, Any]:
+    def projection_cursor(self, scope: MemoryScope, projector: str, *,
+                          timeline_id: str | None = None) -> dict[str, Any]:
         """Return a projector watermark for exactly one derived graph namespace."""
         projector = _require_key(projector, "projector")
-        namespace = self.graph_namespace(scope)
+        namespace = self.graph_namespace(scope, timeline_id=timeline_id)
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT * FROM projection_cursors WHERE projector = ? AND namespace = ?",
@@ -1990,11 +1991,12 @@ class SmacxStore:
         *,
         status: str = "ready",
         last_error: str | None = None,
+        expected_timeline_id: str | None = None,
     ) -> dict[str, Any]:
         """Advance after a completed projection, or record a failure without advancing."""
         projector = _require_key(projector, "projector")
         status = _require_key(status, "projection_status")
-        namespace = self.graph_namespace(scope)
+        namespace = self.graph_namespace(scope, timeline_id=expected_timeline_id)
         event_id: str | None = None
         created_unix: float | None = None
         if event is not None:
@@ -2008,6 +2010,7 @@ class SmacxStore:
         now = time.time()
         with self.transaction() as connection:
             self.require_scope(scope, connection=connection)
+            self._require_projection_timeline(connection, scope, expected_timeline_id)
             existing = connection.execute(
                 "SELECT * FROM projection_cursors WHERE projector = ? AND namespace = ?",
                 (projector, namespace),
@@ -2032,12 +2035,33 @@ class SmacxStore:
                 (projector, namespace),
             ).fetchone())
 
-    def reset_projection_cursor(self, scope: MemoryScope, projector: str) -> bool:
+    @staticmethod
+    def _require_projection_timeline(connection: sqlite3.Connection, scope: MemoryScope,
+                                     expected_timeline_id: str | None) -> None:
+        """Fence cursor writes under the same SQLite writer lock as recovery.
+
+        An event may legitimately belong to an inherited ancestor prefix. The
+        publication authority is the captured destination timeline, not equality
+        between that destination and the source event's timeline.
+        """
+        if expected_timeline_id is None:
+            return
+        row = connection.execute(
+            "SELECT metadata_json FROM matches WHERE match_id=?", (scope.match_id,),
+        ).fetchone()
+        active = str(json.loads(row["metadata_json"]).get("active_memory_timeline")
+                     or "timeline-main") if row else ""
+        if active != expected_timeline_id:
+            raise ScopeViolation("projection_timeline_changed")
+
+    def reset_projection_cursor(self, scope: MemoryScope, projector: str, *,
+                                expected_timeline_id: str | None = None) -> bool:
         """Forget only the local watermark; the external graph is never mutated here."""
         projector = _require_key(projector, "projector")
-        namespace = self.graph_namespace(scope)
+        namespace = self.graph_namespace(scope, timeline_id=expected_timeline_id)
         with self.transaction() as connection:
             self.require_scope(scope, connection=connection)
+            self._require_projection_timeline(connection, scope, expected_timeline_id)
             cursor = connection.execute(
                 "DELETE FROM projection_cursors WHERE projector = ? AND namespace = ?",
                 (projector, namespace),

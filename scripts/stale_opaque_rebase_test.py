@@ -46,13 +46,15 @@ def main() -> int:
               "requires": {"confirm_disband": 1}}], choice_kind="unit_actions",
             choice_arguments={"unit_id": 15, "target_tile_id": -1, "target_unit_id": -1},
             focus={"kind": "ready_unit", "unit": {"id": 15}}, turn=1, year=2101,
-            phase="turn",
+            phase="turn", native_binding_id="original-native-binding",
         )
         result = smacx_mcp.smac_execute_choice(decision_id, choices[0]["choice_id"])
         if not result.get("ok") or result.get("guard_revalidated") is not True or attempts != 2:
             raise AssertionError(result)
         command_revisions = [payload.get("expected_revision") for operation, payload in calls
                              if operation == "semantic_command"]
+        assert [payload.get("choice_binding_id") for operation, payload in calls
+                if operation == "semantic_command"] == ["original-native-binding"] * 2
         if command_revisions != ["r1", "r2"]:
             raise AssertionError(command_revisions)
         confirmations = [payload.get("confirm_disband") for operation, payload in calls

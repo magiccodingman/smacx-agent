@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 
+from native_command_guard import catalog_guard, same_selected_unit, same_snapshot_catalog
 from smacx_controller import bridge_request, new_game
 
 
@@ -31,11 +32,11 @@ def main() -> int:
     unit = next(item for item in before.get("items", [])
                 if item.get("own_unit_ref") == refs[0].get("own_unit_ref"))
     unit_id = int(unit["id"])
+    catalog = same_snapshot_catalog(snapshot, bridge_request("semantic_choices", kind="interaction"))
+    same_selected_unit(unit, catalog)
     fabricated = bridge_request(
         "semantic_command", command="disband_unit", unit_id=unit_id,
-        confirm_disband=1, match_id=snapshot["match_id"],
-        session_id=snapshot["session_id"],
-        expected_revision=snapshot["revision"],
+        confirm_disband=1, **catalog_guard(catalog),
     )
     after = bridge_request("list_units", scope="own", limit=200)
     final_snapshot = bridge_request("semantic_snapshot").get("snapshot", {})

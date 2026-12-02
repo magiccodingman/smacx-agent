@@ -6,6 +6,7 @@ Test-only fixtures are applied identically on both peers before guarded commands
 """
 import hashlib,json,os,subprocess,tempfile,time
 from pathlib import Path
+from native_command_guard import same_catalog_state
 from smacx_control import ControlPlane
 from smacx_docker import DockerClient
 from smacx_store import MemoryScope,SmacxStore
@@ -16,7 +17,7 @@ def exercise(manager, ids, *, full=True, pod_only=False):
     def call(i, op, **args):return manager._native_request(i,op,timeout=30,**args)
     def command(i,frame,name,**args):
         return call(i,'semantic_command',command=name,match_id=frame['match_id'],
-                    session_id=frame['session_id'],expected_revision=frame['revision'],**args)
+                    session_id=frame['session_id'],choice_binding_id=frame["choice_binding_id"], expected_revision=frame['revision'],**args)
     def settled():
         deadline=time.monotonic()+45
         while time.monotonic()<deadline:
@@ -66,6 +67,7 @@ def exercise(manager, ids, *, full=True, pod_only=False):
         assert any(r.get('command')==name and all(r.get(k)==v for k,v in args.items()) for r in frame['choices']),(name,args,frame)
         bad=command(ids[0],frame,name,unit_id=999999,**args)
         assert not bad.get('ok'),bad
+        frame=same_catalog_state(frame,call(ids[0],'semantic_choices',kind='unit_actions',unit_id=fx['unit_id']))
         receipt=command(ids[0],frame,name,unit_id=fx['unit_id'],**args)
         assert receipt.get('ok'),receipt
         duplicate=command(ids[0],frame,name,unit_id=fx['unit_id'],**args)
