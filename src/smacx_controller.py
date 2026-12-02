@@ -1577,7 +1577,7 @@ def read_platform_memory(
             return {
                 "ok": True,
                 "identity": identity,
-                "projection": store.projection_cursor(scope, "graphiti-v1"),
+                "projection": store.graphiti_projection_cursor(scope),
                 "journal_authoritative": True,
                 "sqlite_role": "projection_cursor_cache",
                 "graphiti_optional": True,

@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextvars
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import hashlib
@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any, Mapping, Protocol
+from urllib.request import Request, urlopen
 import uuid
 
 from smacx_generation import (
@@ -40,23 +41,33 @@ _EMBEDDING_PURPOSE: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
-def _purpose_aware_embedder(config: Any) -> Any:
-    """Tag internal embedding calls without retaining their input text."""
+def _purpose_aware_embedder(config: Any, space_id: str | None = None) -> Any:
+    """Check the identity on the same response that carries the vectors."""
     from graphiti_core.embedder.openai import OpenAIEmbedder
 
+    space_digest = hashlib.sha256(space_id.encode("utf-8")).hexdigest() if space_id else None
+
     class SmacxOpenAIEmbedder(OpenAIEmbedder):
+        async def _embed(self, inputs):
+            headers = {"X-SMACX-Embedding-Purpose": _EMBEDDING_PURPOSE.get()}
+            if space_id is None:
+                return await self.client.embeddings.create(
+                    input=inputs, model=self.config.embedding_model, extra_headers=headers)
+            response = await self.client.embeddings.with_raw_response.create(
+                input=inputs, model=self.config.embedding_model, extra_headers=headers)
+            if response.headers.get("X-SMACX-Embedding-Space") != space_digest:
+                raise RuntimeError("graphiti_embedding_space_changed")
+            result = response.parse()
+            if any(len(item.embedding) != self.config.embedding_dim for item in result.data):
+                raise RuntimeError("graphiti_embedding_dimensions_changed")
+            return result
+
         async def create(self, input_data):
-            result = await self.client.embeddings.create(
-                input=input_data, model=self.config.embedding_model,
-                extra_headers={"X-SMACX-Embedding-Purpose": _EMBEDDING_PURPOSE.get()},
-            )
+            result = await self._embed(input_data)
             return result.data[0].embedding[:self.config.embedding_dim]
 
         async def create_batch(self, input_data_list):
-            result = await self.client.embeddings.create(
-                input=input_data_list, model=self.config.embedding_model,
-                extra_headers={"X-SMACX-Embedding-Purpose": _EMBEDDING_PURPOSE.get()},
-            )
+            result = await self._embed(input_data_list)
             return [item.embedding[:self.config.embedding_dim] for item in result.data]
 
     return SmacxOpenAIEmbedder(config=config)
@@ -100,6 +111,32 @@ class GraphitiRuntimeConfig:
     embed_api_key: str
     embed_model: str
     embed_dim: int
+    embed_space_id: str | None = None
+
+    @property
+    def embedding_space(self) -> str | None:
+        if self.embed_space_id is None:
+            return None
+        return f"{self.embed_dim}:{self.embed_space_id}"
+
+
+async def read_embedding_space(base_url: str, api_key: str) -> str:
+    def read_space() -> str:
+        request = Request(base_url.rstrip("/") + "/embedding-space", headers={
+            "Authorization": "Bearer " + api_key,
+            "Accept": "application/json",
+        })
+        with urlopen(request, timeout=5) as response:
+            value = json.loads(response.read(4097)).get("space_id")
+        if not isinstance(value, str) or not value.strip() or len(value) > 240:
+            raise RuntimeError("graphiti_embedding_space_unavailable")
+        return value
+
+    return await asyncio.to_thread(read_space)
+
+
+async def identify_embedding_space(config: GraphitiRuntimeConfig) -> GraphitiRuntimeConfig:
+    return replace(config, embed_space_id=await read_embedding_space(config.embed_base_url, config.embed_api_key))
 
 
 def graphiti_generation_parameters(
@@ -270,7 +307,8 @@ class GraphitiCoreSink:
 
     def __init__(self, client: Any, episode_type: Any, clear_data: Any,
                  *, fingerprint: str = "environment", llm_client: Any | None = None,
-                 reasoning_effort: str = "none") -> None:
+                 reasoning_effort: str = "none", embedding_space: str | None = None) -> None:
+        self.embedding_space = embedding_space
         self._client = client
         self._episode_type = episode_type
         self._clear_data = clear_data
@@ -310,6 +348,8 @@ class GraphitiCoreSink:
 
         llm_api_key = _environment_secret("SMACX_GRAPHITI_LLM_API_KEY", "local")
         embed_api_key = _environment_secret("SMACX_GRAPHITI_EMBED_API_KEY", llm_api_key)
+        embed_space_id = await read_embedding_space(required["SMACX_GRAPHITI_EMBED_BASE_URL"], embed_api_key)
+        embed_dim = int(required["SMACX_GRAPHITI_EMBED_DIM"])
         llm_config = LLMConfig(
             api_key=llm_api_key,
             model=required["SMACX_GRAPHITI_LLM_MODEL"],
@@ -336,14 +376,14 @@ class GraphitiCoreSink:
             embedder=_purpose_aware_embedder(OpenAIEmbedderConfig(
                 api_key=embed_api_key,
                 embedding_model=required["SMACX_GRAPHITI_EMBED_MODEL"],
-                embedding_dim=int(required["SMACX_GRAPHITI_EMBED_DIM"]),
+                embedding_dim=embed_dim,
                 base_url=required["SMACX_GRAPHITI_EMBED_BASE_URL"],
-            )),
+            ), embed_space_id),
             cross_encoder=OpenAIRerankerClient(client=llm_client.client, config=llm_config),
             max_coroutines=max(1, min(int(os.environ.get("SMACX_GRAPHITI_CONCURRENCY", "2")), 16)),
         )
         await client.build_indices_and_constraints()
-        return cls(client, EpisodeType, clear_data)
+        return cls(client, EpisodeType, clear_data, embedding_space=f"{embed_dim}:{embed_space_id}")
 
     @classmethod
     async def from_config(cls, config: GraphitiRuntimeConfig) -> "GraphitiCoreSink":
@@ -371,7 +411,7 @@ class GraphitiCoreSink:
             embedder=_purpose_aware_embedder(OpenAIEmbedderConfig(
                 api_key=config.embed_api_key, embedding_model=config.embed_model,
                 embedding_dim=config.embed_dim, base_url=config.embed_base_url,
-            )),
+            ), config.embed_space_id),
             cross_encoder=OpenAIRerankerClient(client=llm_client.client, config=llm_config),
             max_coroutines=max(1, min(int(os.environ.get("SMACX_GRAPHITI_CONCURRENCY", "2")), 16)),
         )
@@ -379,6 +419,7 @@ class GraphitiCoreSink:
         return cls(
             client, EpisodeType, clear_data, fingerprint=config.fingerprint,
             llm_client=llm_client, reasoning_effort=config.reasoning_effort,
+            embedding_space=config.embedding_space,
         )
 
     async def probe_extraction(self) -> dict[str, Any]:
@@ -548,6 +589,7 @@ class GraphitiProjector:
         self.store = store
         self.sink = sink
         self.projector_name = projector_name
+        self.embedding_space = getattr(sink, "embedding_space", None)
         self.journal = CampaignJournal(
             store.path.parent / "campaigns",
             timeline_resolver=store.active_timeline_id,
@@ -582,7 +624,7 @@ class GraphitiProjector:
     def episode_for_event(self, scope: MemoryScope, event: Mapping[str, Any], *,
                           timeline_id: str | None = None) -> GraphEpisode:
         timeline = timeline_id or self.store.active_timeline_id(scope)
-        namespace = self.store.graph_namespace(scope, timeline_id=timeline)
+        namespace = self.store.graph_namespace(scope, timeline_id=timeline, embedding_space=self.embedding_space)
         event_id = str(event["event_id"])
         stable_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{namespace}:{event_id}"))
         observed_unix = float(event.get("observed_unix") or event.get("created_unix"))
@@ -628,8 +670,8 @@ class GraphitiProjector:
             "blocked": status == "blocked", "projected": projected, "skipped": skipped,
             "processed": projected + skipped, "remaining_hint": remaining,
             "cursor": self.store.projection_cursor(
-                scope, self.projector_name, timeline_id=timeline),
-            "namespace": self.store.graph_namespace(scope, timeline_id=timeline),
+                scope, self.projector_name, timeline_id=timeline, embedding_space=self.embedding_space),
+            "namespace": self.store.graph_namespace(scope, timeline_id=timeline, embedding_space=self.embedding_space),
             "timeline_id": timeline, "journal_authoritative": True,
             "sqlite_role": "projection_cursor_cache", **details,
         }
@@ -642,7 +684,7 @@ class GraphitiProjector:
         if self._generation_changed(scope, timeline):
             return self._result(scope, timeline, status="superseded",
                                 error="graphiti_timeline_changed")
-        cursor = self.store.projection_cursor(scope, self.projector_name, timeline_id=timeline)
+        cursor = self.store.projection_cursor(scope, self.projector_name, timeline_id=timeline, embedding_space=self.embedding_space)
         if cursor.get("status") == "rebuild_required":
             # A destructive graph clear may have succeeded remotely even if
             # its await failed. Only an explicit successful rebuild may trust
@@ -657,6 +699,7 @@ class GraphitiProjector:
         if committed_cursor is None:
             committed_cursor = WorldStore(self.store).committed_cursor(scope, timeline)
         projected = skipped = 0
+        cursor_status = "building" if self.embedding_space and cursor["status"] != "ready" else "ready"
         for event in events:
             if self._generation_changed(scope, timeline):
                 return self._result(scope, timeline, status="superseded", projected=projected,
@@ -680,7 +723,7 @@ class GraphitiProjector:
                         self.store.advance_projection_cursor(
                             scope, self.projector_name, None, status="error",
                             last_error=f"{type(exc).__name__}: {exc}"[:2000],
-                            expected_timeline_id=timeline)
+                            expected_timeline_id=timeline, embedding_space=self.embedding_space)
                     except ScopeViolation as changed:
                         if str(changed) != "projection_timeline_changed":
                             raise
@@ -694,8 +737,8 @@ class GraphitiProjector:
                 # transaction that activates a restored timeline. The original
                 # event may come from a verified ancestor; never relabel it.
                 self.store.advance_projection_cursor(
-                    scope, self.projector_name, event, status="ready", last_error=None,
-                    expected_timeline_id=timeline)
+                    scope, self.projector_name, event, status=cursor_status, last_error=None,
+                    expected_timeline_id=timeline, embedding_space=self.embedding_space)
             except ScopeViolation as changed:
                 if str(changed) != "projection_timeline_changed":
                     raise
@@ -708,6 +751,16 @@ class GraphitiProjector:
                                 skipped=skipped, error="graphiti_timeline_changed")
         remaining = (len(events) == min(max(limit, 1), 500)
                      and (through_event_id is None or events[-1]["event_id"] != through_event_id))
+        if not remaining and cursor_status == "building":
+            try:
+                self.store.advance_projection_cursor(
+                    scope, self.projector_name, None, expected_timeline_id=timeline,
+                    embedding_space=self.embedding_space)
+            except ScopeViolation as changed:
+                if str(changed) != "projection_timeline_changed":
+                    raise
+                return self._result(scope, timeline, status="superseded", projected=projected,
+                                    skipped=skipped, error="graphiti_timeline_changed")
         return self._result(scope, timeline, status="progress" if remaining else "complete",
                             projected=projected, skipped=skipped, remaining=remaining)
 
@@ -720,7 +773,7 @@ class GraphitiProjector:
         caller may queue a later retry after world publication catches up.
         """
         timeline = timeline_id or self.store.active_timeline_id(scope)
-        namespace = self.store.graph_namespace(scope, timeline_id=timeline)
+        namespace = self.store.graph_namespace(scope, timeline_id=timeline, embedding_space=self.embedding_space)
         projected = skipped = 0
         if self._generation_changed(scope, timeline):
             return {**self._result(scope, timeline, status="superseded",
@@ -742,7 +795,7 @@ class GraphitiProjector:
                     self.store.advance_projection_cursor(
                         scope, self.projector_name, None, status="rebuild_required",
                         last_error="graphiti_group_clear_pending",
-                        expected_timeline_id=timeline)
+                        expected_timeline_id=timeline, embedding_space=self.embedding_space)
                 except ScopeViolation as changed:
                     if str(changed) != "projection_timeline_changed":
                         raise
@@ -751,14 +804,16 @@ class GraphitiProjector:
                 await self.sink.clear_group(namespace)
                 try:
                     self.store.reset_projection_cursor(scope, self.projector_name,
-                                                       expected_timeline_id=timeline)
+                                                       expected_timeline_id=timeline, embedding_space=self.embedding_space)
                 except ScopeViolation as changed:
                     if str(changed) != "projection_timeline_changed":
                         raise
                     return {**self._result(scope, timeline, status="superseded",
                                           error="graphiti_timeline_changed"), "rebuild": True}
                 if boundary["event_id"] is None:
-                    return {**self._result(scope, timeline, status="complete"), "rebuild": True}
+                    result = await self.run_once(scope, limit=limit, timeline_id=timeline,
+                                                 committed_cursor=committed)
+                    return {**result, "rebuild": True}
                 while True:
                     # Skipped-only batches must also yield to cancellation and
                     # the worker heartbeat. A barrier returns to the scheduler.
@@ -796,7 +851,12 @@ class GraphitiProjector:
         timeline = result["timeline_id"]
         current = result["namespace"]
         cleared: list[str] = []
-        for namespace in sorted(set(retired_namespaces)):
+        # Control records timeline-only retirement hints. Map each hint into
+        # the captured embedding space; other graph generations survive rollback.
+        for legacy in sorted(set(retired_namespaces)):
+            if not re.fullmatch(r"smacx_[0-9a-f]{48}", legacy):
+                continue
+            namespace = self.store.graph_embedding_namespace(legacy, self.embedding_space)
             if self._generation_changed(scope, timeline):
                 return {**result, "ok": False, "status": "superseded", "complete": False,
                         "error": "graphiti_timeline_changed", "retired_namespaces_cleared": cleared}

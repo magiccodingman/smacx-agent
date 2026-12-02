@@ -143,6 +143,28 @@ failed rebuild remains observable and blocks that match's next Hermes start
 when Graphiti is enabled. Repeated recovery accumulates any uncleared retired
 namespaces so a later successful rebuild collects them too.
 
+### Embedding-space transitions
+
+Upgrade the knowledge facade and Graphiti worker together. The facade reports
+its embedding-space identity and stamps each vector response with that identity's
+digest. The worker rejects a vector response if the digest or dimension differs
+from the space captured for the operation. An older facade without this
+identity contract leaves the new worker unavailable.
+
+The graph and its SQLite cursor are keyed by the fair-play scope, timeline,
+embedding space, and dimensions. On first use of a space, Graphiti replays
+canonical events into its own namespace. Recall waits for that replay to
+complete. A restart in the same space keeps the same namespace and cursor.
+Timeline retirement clears only the retired timeline in the currently selected
+space.
+
+The previous release's unversioned graphs and cursors remain available to the
+matching previous worker and facade. Keep the original knowledge database
+snapshot as part of that rollback pair. Earlier graphs have no recorded
+embedding identity, so the new worker also replays existing installations
+whose provider settings remain the same. Canonical journals stay in place.
+Retain previous spaces until their rollback window ends.
+
 Hermes recovery snapshots follow the same bounded policy. Only the latest
 verified checkpoint directory for a match is retained, and its archive contains
 only that match's sessions from the shared agent profile. The replacement is

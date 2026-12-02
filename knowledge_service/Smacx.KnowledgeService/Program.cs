@@ -181,6 +181,14 @@ app.MapGet("/v1/models", () => Results.Ok(new
     data = new[] { new { id = embeddingConfiguration.ModelId ?? "smacx-local-embeddings", @object = "model" } },
 }));
 
+app.MapGet("/v1/embedding-space", (IServiceProvider services) =>
+{
+    var space = services.GetService<GraphEmbeddingFacade>()?.SpaceId();
+    return string.IsNullOrWhiteSpace(space)
+        ? Results.StatusCode(StatusCodes.Status503ServiceUnavailable)
+        : Results.Ok(new { space_id = space });
+});
+
 app.MapPost("/v1/embeddings", async (
     OpenAiEmbeddingRequest request, HttpRequest httpRequest,
     GraphEmbeddingFacade embedding, CancellationToken cancellationToken) =>
@@ -196,7 +204,14 @@ app.MapPost("/v1/embeddings", async (
     var requestedPurpose = httpRequest.Headers["X-SMACX-Embedding-Purpose"].ToString();
     var purpose = requestedPurpose is "graphiti_projection" or "graphiti_recall"
         ? requestedPurpose : "graphiti_projection";
+    var space = embedding.SpaceId();
+    if (string.IsNullOrWhiteSpace(space))
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
     var generated = await embedding.EmbedAsync(inputs, cancellationToken, purpose);
+    if (!string.Equals(space, embedding.SpaceId(), StringComparison.Ordinal))
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    httpRequest.HttpContext.Response.Headers["X-SMACX-Embedding-Space"] = Convert.ToHexStringLower(
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(space)));
     var output = generated.Vectors.Select((vector, index) =>
         (object)new { @object = "embedding", index, embedding = vector }).ToArray();
     return Results.Ok(new

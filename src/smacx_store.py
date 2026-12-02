@@ -1466,7 +1466,15 @@ class SmacxStore:
             raise StoreError("invalid_active_memory_timeline")
         return value
 
-    def graph_namespace(self, scope: MemoryScope, *, timeline_id: str | None = None) -> str:
+    @staticmethod
+    def graph_embedding_namespace(namespace: str, embedding_space: str | None) -> str:
+        if embedding_space is None:
+            return namespace
+        material = f"smacx-graph-embedding-v1\x1f{namespace}\x1f{embedding_space}"
+        return "smacx_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:48]
+
+    def graph_namespace(self, scope: MemoryScope, *, timeline_id: str | None = None,
+                        embedding_space: str | None = None) -> str:
         self.require_scope(scope)
         # FalkorDB graph names use a conservative portable character set. Keep
         # the exact fair-play tuple authoritative in SQLite and expose only its
@@ -1475,7 +1483,8 @@ class SmacxStore:
             self.installation_id(), scope.match_id, scope.agent_id, scope.perspective_id,
             timeline_id or self.active_timeline_id(scope),
         ))
-        return "smacx_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:48]
+        legacy = "smacx_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:48]
+        return self.graph_embedding_namespace(legacy, embedding_space)
 
     def ensure_agent(
         self,
@@ -1934,11 +1943,20 @@ class SmacxStore:
             ).fetchall()
         return [self._decode_row(row, "payload_json") for row in rows]
 
+    def graphiti_projection_cursor(self, scope: MemoryScope) -> dict[str, Any]:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT json_extract(metadata_json, '$.embedding_space') FROM graphiti_runtime_state WHERE singleton=1"
+            ).fetchone()
+        space = row[0] if row and isinstance(row[0], str) else None
+        return self.projection_cursor(scope, "graphiti-v1", embedding_space=space)
+
     def projection_cursor(self, scope: MemoryScope, projector: str, *,
-                          timeline_id: str | None = None) -> dict[str, Any]:
+                          timeline_id: str | None = None,
+                          embedding_space: str | None = None) -> dict[str, Any]:
         """Return a projector watermark for exactly one derived graph namespace."""
         projector = _require_key(projector, "projector")
-        namespace = self.graph_namespace(scope, timeline_id=timeline_id)
+        namespace = self.graph_namespace(scope, timeline_id=timeline_id, embedding_space=embedding_space)
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT * FROM projection_cursors WHERE projector = ? AND namespace = ?",
@@ -1992,11 +2010,12 @@ class SmacxStore:
         status: str = "ready",
         last_error: str | None = None,
         expected_timeline_id: str | None = None,
+        embedding_space: str | None = None,
     ) -> dict[str, Any]:
         """Advance after a completed projection, or record a failure without advancing."""
         projector = _require_key(projector, "projector")
         status = _require_key(status, "projection_status")
-        namespace = self.graph_namespace(scope, timeline_id=expected_timeline_id)
+        namespace = self.graph_namespace(scope, timeline_id=expected_timeline_id, embedding_space=embedding_space)
         event_id: str | None = None
         created_unix: float | None = None
         if event is not None:
@@ -2055,10 +2074,11 @@ class SmacxStore:
             raise ScopeViolation("projection_timeline_changed")
 
     def reset_projection_cursor(self, scope: MemoryScope, projector: str, *,
-                                expected_timeline_id: str | None = None) -> bool:
+                                expected_timeline_id: str | None = None,
+                                embedding_space: str | None = None) -> bool:
         """Forget only the local watermark; the external graph is never mutated here."""
         projector = _require_key(projector, "projector")
-        namespace = self.graph_namespace(scope, timeline_id=expected_timeline_id)
+        namespace = self.graph_namespace(scope, timeline_id=expected_timeline_id, embedding_space=embedding_space)
         with self.transaction() as connection:
             self.require_scope(scope, connection=connection)
             self._require_projection_timeline(connection, scope, expected_timeline_id)
